@@ -31,6 +31,7 @@ if (brand) {
   }
 }
 
+const devOrigin = brand ? 'http://localhost:5273' : 'http://localhost:5173'
 const isDev = process.env.VITE_DEV === '1'
 const MAX_PREVIEW_BYTES = 5 * 1024 * 1024
 const MAX_WORKSPACE_FILE_BYTES = 2 * 1024 * 1024
@@ -3041,7 +3042,7 @@ function installResponseSecurity() {
 function isAllowedAppUrl(rawUrl) {
   try {
     const u = new URL(rawUrl)
-    if (isDev) return u.origin === 'http://localhost:5173'
+    if (isDev) return u.origin === devOrigin
     if (u.protocol !== 'file:') return false
     const p = path.resolve(fileURLToPath(u))
     const distDir = path.resolve(__dirname, '..', 'dist')
@@ -3100,7 +3101,7 @@ function createWindow() {
   })
 
   if (isDev) {
-    mainWindow.loadURL('http://localhost:5173/?shell=desk')
+    mainWindow.loadURL(devOrigin + '/?shell=desk')
     if (process.env.SPECFERRY_DEVTOOLS !== '0') mainWindow.webContents.openDevTools({ mode: 'detach' })
   } else {
     mainWindow.loadFile(path.join(__dirname, '..', 'dist', 'index.html'), {

@@ -69,7 +69,7 @@ public final class ObjectSetValidator {
         validateOperations(finalObjects, opFields);
     }
 
-    /** SETTINGS 至多一个。 */
+    /** 校验本次提交涉及的模型名称，以及旧名称是否仍被引用。 */
     private static void validateSchemaChanges(Map<ObjectId, StoredObject> before,
             Map<ObjectId, StoredObject> after, Map<ObjectId, String> changes) {
         Set<String> removed = new HashSet<>();
@@ -124,6 +124,7 @@ public final class ObjectSetValidator {
         for (JsonNode child : node) checkReferences(child, removed, id, changes);
     }
 
+    /** SETTINGS 至多一个。 */
     private static void validateSingleSettings(Map<ObjectId, StoredObject> finalObjects,
             Map<ObjectId, String> opFields) {
         List<StoredObject> settings = new ArrayList<>();

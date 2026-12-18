@@ -29,6 +29,17 @@ export function mergeStructure(
   additions: string[],
   path = '',
 ): Obj {
+  if (
+    !path &&
+    ((current.type && incoming.type && incoming.type !== current.type) ||
+      current.$ref ||
+      current.oneOf ||
+      current.anyOf ||
+      current.allOf)
+  ) {
+    conflicts.push('现有结构与扫描模型不兼容，保留项目定义')
+    return current
+  }
   const out = { ...current }
   for (const [key, value] of Object.entries(incoming)) {
     const where = path + '/' + key

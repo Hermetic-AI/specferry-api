@@ -9,14 +9,20 @@ const sample = scan([
     text: 'class User(BaseModel):\n    name: str\n    age: int\n@app.get("/users",response_model=User)\ndef read():\n    pass',
   },
 ])
-function model(name: string, properties: unknown) {
+function model(name: string, properties: unknown): OnlineObjectVM {
   return {
     id: name,
     kind: 'schema',
     name,
     digest: 'abc',
-    summary: '', method: '', path: '', folder: '', schemaType: 'object', tags: [], rev: 1,
     raw: { id: name, name, schema: { type: 'object', properties } },
+    method: '',
+    path: '',
+    folder: '',
+    summary: '',
+    schemaType: 'object',
+    tags: [],
+    rev: 1,
   } satisfies OnlineObjectVM
 }
 it('selects required models and blocks unresolved dependencies', () => {

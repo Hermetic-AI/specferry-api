@@ -33,3 +33,5 @@ pnpm dev
 - icon.ico 是包含 256 像素版本的 Windows 图标。
 
 该目录被 Git 忽略。使用独立品牌分支时，在仓库根目录执行 `git restore --source=origin/branding --worktree -- frontend/branding.local` 可将已获取的品牌文件放入本地构建目录。此操作会覆盖目录下的同名文件。切勿在此存放密钥。品牌仅涉及产品展示和桌面打包，数据格式与 API 保持通用。
+
+本地默认开发和预览端口分别为 5173 和 4173。加载自定义品牌后使用 5273 和 4273，以便两个版本同时运行。

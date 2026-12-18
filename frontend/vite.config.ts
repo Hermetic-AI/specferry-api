@@ -216,8 +216,9 @@ export default defineConfig(({ mode }) => ({
       },
     },
   },
+  preview: { port: localBrand ? 4273 : 4173 },
   server: {
-    port: 5173,
+    port: localBrand ? 5273 : 5173,
     proxy: {
       // 开发态代理前缀 /dev-api（.env.development 的 VITE_API_BASE_URL），
       // 与前端 SPA 路由 /api（接口页）区分，避免页面请求被误转发到后端；

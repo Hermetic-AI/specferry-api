@@ -5,6 +5,8 @@ import { existsSync } from 'node:fs'
  * 浏览器选择：优先使用 Playwright 下载的 Chromium；若本机未安装对应版本但已有 Chrome，
  * 则回退 channel=chrome（可用 PW_CHANNEL 显式覆盖，例如 PW_CHANNEL=msedge）。
  */
+const port = existsSync('branding.local/brand.json') ? 4273 : 4173
+const previewUrl = 'http://127.0.0.1:' + port
 const bundledPath = chromium.executablePath()
 const browserChannel = process.env.PW_CHANNEL || (existsSync(bundledPath) ? undefined : 'chrome')
 
@@ -23,7 +25,7 @@ export default defineConfig({
   timeout: 30000,
   expect: { timeout: 8000 },
   use: {
-    baseURL: process.env.E2E_BASE_URL || 'http://127.0.0.1:4173',
+    baseURL: process.env.E2E_BASE_URL || previewUrl,
     channel: browserChannel,
     trace: 'on-first-retry',
     screenshot: 'only-on-failure',
@@ -37,8 +39,8 @@ export default defineConfig({
   webServer: process.env.E2E_BASE_URL
     ? undefined
     : {
-        command: 'pnpm preview --host 127.0.0.1 --port 4173 --strictPort',
-        url: 'http://127.0.0.1:4173',
+        command: `pnpm preview --host 127.0.0.1 --port ${port} --strictPort`,
+        url: previewUrl,
         reuseExistingServer: !process.env.CI,
         timeout: 120000,
       },

@@ -1,0 +1,10 @@
+plugins {
+    id 'java-library'
+}
+
+description = 'IR Schema、事件契约与跨端样例'
+
+dependencies {
+    testImplementation 'com.fasterxml.jackson.core:jackson-databind'
+    testImplementation 'org.yaml:snakeyaml'
+}

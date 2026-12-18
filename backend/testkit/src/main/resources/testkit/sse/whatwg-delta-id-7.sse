@@ -1,0 +1,6 @@
+: keepalive
+id: 7
+event: delta
+data: 你
+data: 好
+

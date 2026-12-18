@@ -1,0 +1,262 @@
+// 两端共用。将独立字段、整组输入和表格内联编辑的焦点放在各自的交互边界上。
+body {
+  --control-line: color-mix(in srgb, var(--edge), var(--muted) 12%);
+  --control-hover: color-mix(in srgb, var(--edge), var(--accent) 48%);
+  --control-ring: 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent);
+  --control-shadow: 0 1px 2px color-mix(in srgb, var(--rail) 5%, transparent);
+  --control-transition:
+    border-color 140ms ease, box-shadow 140ms ease, background-color 140ms ease, color 140ms ease;
+}
+
+label {
+  font-size: 13px;
+}
+label:has(> .field) {
+  color: var(--text);
+  font-weight: 500;
+}
+label .field {
+  margin: 6px 0 14px;
+}
+label:has(> input:is([type='checkbox'], [type='radio']):enabled) {
+  cursor: pointer;
+}
+:is(.netGrid, .formGrid) label > .field {
+  margin: 0;
+}
+
+.field,
+.editor,
+.pasteBox {
+  display: block;
+  width: 100%;
+  padding: 7px 11px;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 20px;
+  color: var(--ink);
+  background-color: var(--bg);
+  border: 1px solid var(--control-line);
+  border-radius: var(--r);
+  box-shadow: var(--control-shadow);
+}
+textarea.field,
+.editor,
+.pasteBox {
+  padding-block: 9px;
+  line-height: 1.65;
+  resize: vertical;
+}
+.editor {
+  font: 13px/1.7 var(--mono);
+  min-height: 124px;
+}
+.field.compactField {
+  width: auto;
+  margin: 0;
+  padding-block: 4px;
+  padding-left: 8px;
+  font-size: 12.5px;
+  border-radius: 6px;
+}
+
+:where(.field, .editor, .pasteBox, .renameBox, .cellInput, .search, .frameSearch, .url) {
+  transition: var(--control-transition);
+}
+:where(input, textarea) {
+  caret-color: var(--accent);
+}
+:is(.field, .editor, .pasteBox, .renameBox, .cellInput):where(:enabled):hover,
+:is(.search, .frameSearch, .url):hover {
+  border-color: var(--control-hover);
+}
+:is(.field, .editor, .pasteBox, .renameBox, .cellInput):focus,
+:is(.search, .frameSearch, .url):focus-within {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: var(--control-ring);
+}
+:is(.field, .editor, .pasteBox, .cellInput):is([aria-invalid='true'], :user-invalid) {
+  border-color: var(--red);
+  &:focus {
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--red) 14%, transparent);
+  }
+}
+:is(.field, .editor, .pasteBox, .cellInput):is([readonly], :disabled) {
+  color: var(--muted);
+  background-color: var(--soft);
+}
+:where(input, select, textarea):disabled {
+  cursor: not-allowed;
+}
+:where(input, select, textarea):where(
+    :not(.field, .editor, .renameBox, .cellInput, .pasteBox)
+  ):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+:is(.search, .frameSearch, .url) input:focus-visible {
+  outline: none;
+}
+
+select.field:where(:not([multiple], [size])) {
+  appearance: none;
+  padding-right: 30px;
+  text-overflow: ellipsis;
+  background-image:
+    linear-gradient(45deg, transparent 49%, var(--muted) 50% 70%, transparent 71%),
+    linear-gradient(-45deg, transparent 49%, var(--muted) 50% 70%, transparent 71%);
+  background-position:
+    right 15px center,
+    right 10px center;
+  background-size: 5px 5px;
+  background-repeat: no-repeat;
+}
+input[type='file'] {
+  max-width: 100%;
+  font-size: 13px;
+  color: var(--muted);
+  &.field {
+    padding: 4px 8px 4px 4px;
+  }
+  &::file-selector-button {
+    font: inherit;
+    border: none;
+    border-radius: 5px;
+    margin-right: 10px;
+    padding: 3px 10px;
+    color: var(--accent);
+    background: var(--light);
+  }
+  &:enabled::file-selector-button {
+    cursor: pointer;
+  }
+  &:enabled:hover::file-selector-button {
+    background: var(--solid);
+    color: white;
+  }
+}
+
+input:is([type='checkbox'], [type='radio']) {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  vertical-align: middle;
+  accent-color: var(--solid);
+  &:enabled {
+    cursor: pointer;
+  }
+  &:focus-visible {
+    outline-offset: 2px;
+  }
+}
+
+@media (forced-colors: none) {
+  input:is([type='checkbox'], [type='radio']) {
+    appearance: none;
+    display: inline-grid;
+    place-content: center;
+    border-radius: 5px;
+    border: 1px solid color-mix(in srgb, var(--edge), var(--muted) 45%);
+    background-color: var(--bg);
+    transition: var(--control-transition);
+    &:enabled:hover {
+      border-color: var(--accent);
+      box-shadow: var(--control-ring);
+    }
+    &:checked,
+    &[type='checkbox']:indeterminate {
+      background-color: var(--solid);
+      border-color: var(--solid);
+    }
+    &:disabled {
+      opacity: 0.55;
+    }
+    &::before {
+      content: '';
+      background: white;
+    }
+  }
+  input[type='checkbox']:checked::before {
+    width: 11px;
+    height: 9px;
+    clip-path: polygon(0 46%, 14% 30%, 39% 58%, 86% 0, 100% 15%, 39% 94%);
+  }
+  input[type='checkbox']:indeterminate::before {
+    width: 9px;
+    height: 2px;
+    clip-path: none;
+  }
+  input[type='radio'] {
+    border-radius: 50%;
+    &:checked::before {
+      width: 6px;
+      height: 6px;
+      border-radius: inherit;
+    }
+  }
+}
+@media (forced-colors: active) {
+  select.field:where(:not([multiple], [size])) {
+    appearance: auto;
+    background-image: none;
+    padding-right: 4px;
+  }
+  :is(.field, .editor, .search, .url, .cellInput, .renameBox, .pasteBox):focus-within {
+    outline: 2px solid Highlight;
+  }
+}
+
+.btn {
+  transition: var(--control-transition);
+  &:enabled:active {
+    box-shadow: none;
+    transform: translateY(1px);
+  }
+  &.primary {
+    box-shadow: 0 2px 4px color-mix(in srgb, var(--solid) 18%, transparent);
+  }
+}
+.btn.small {
+  height: 29px;
+  padding-inline: 9px;
+  gap: 5px;
+  font-size: 12px;
+}
+
+// 表格中的键值对保留紧凑行高，避免每个值都有一圈独立边框。
+:where(.cfgTable, .dataTable, .variableGrid) td :is(input.field, .cellInput):where(:enabled) {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  &:hover {
+    border-color: var(--edge);
+    background-color: var(--bg);
+  }
+  &:focus {
+    border-color: var(--accent);
+    background-color: var(--bg);
+    box-shadow: var(--control-ring);
+  }
+}
+:where(.cfgTable, .dataTable, .variableGrid, .params) tbody tr:is(:hover, :focus-within) {
+  background: color-mix(in srgb, var(--light) 35%, transparent);
+}
+td:has(> :is(input[type='text'], select):not(.field, .cellInput):focus) {
+  background: var(--bg);
+  box-shadow: inset 0 0 0 1px var(--accent);
+  @media (forced-colors: none) {
+    & > :focus {
+      outline: none;
+    }
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  body {
+    --control-transition: none;
+  }
+  .btn:enabled:active {
+    transform: none;
+  }
+}

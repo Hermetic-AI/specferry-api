@@ -1,0 +1,11 @@
+plugins {
+    id 'java-library'
+}
+
+description = '格式转换：OpenAPI 3.x 与 cURL 双向 FormatCodec（P0）'
+
+dependencies {
+    implementation project(':core:model')
+    // YAML 形态的 OpenAPI 解析，版本由 Boot BOM 管理
+    implementation 'com.fasterxml.jackson.dataformat:jackson-dataformat-yaml'
+}

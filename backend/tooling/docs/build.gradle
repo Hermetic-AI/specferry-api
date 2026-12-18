@@ -1,0 +1,9 @@
+plugins {
+    id 'java-library'
+}
+
+description = '文档视图：固定 revision 的 DocView 构建与安全 HTML 渲染'
+
+dependencies {
+    implementation project(':core:model')
+}

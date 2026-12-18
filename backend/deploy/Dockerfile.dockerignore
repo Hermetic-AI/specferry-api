@@ -1,0 +1,9 @@
+# 构建上下文是仓库根目录；这里只放行镜像需要的两样东西，避免把整个仓库与构建目录发给守护进程
+*
+!apps/server/build/libs/specferry-apps-server-*.jar
+!apps/server/build/libs/
+!apps/server/build/
+!apps/server/
+!apps/
+!deploy/bin/
+!deploy/

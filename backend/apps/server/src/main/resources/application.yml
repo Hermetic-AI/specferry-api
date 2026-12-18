@@ -1,0 +1,86 @@
+spring:
+  application:
+    name: specferry-server
+  datasource:
+    url: ${SPECFERRY_DB_URL:jdbc:mysql://127.0.0.1:3306/specferry?connectionTimeZone=UTC&rewriteBatchedStatements=true}
+    username: ${SPECFERRY_DB_USERNAME:specferry}
+    # 本地开发默认密码（对应本机 specferry-mysql 容器）；部署时由 SPRING_DATASOURCE_PASSWORD 或 Compose secrets（configtree）覆盖
+    password: ${SPRING_DATASOURCE_PASSWORD:specferry_dev_pw}
+    hikari:
+      maximum-pool-size: ${SPECFERRY_DB_POOL_MAX:10}
+      # 数据库中断时快速失败，readiness 转为 DOWN，而不是拖住请求线程
+      connection-timeout: 5000
+  flyway:
+    enabled: ${SPECFERRY_FLYWAY_ENABLED:true}
+    locations: classpath:db/migration
+  jackson:
+    time-zone: UTC
+    serialization:
+      write-dates-as-timestamps: false
+  servlet:
+    multipart:
+      # 导入限额：单文件 50 MiB（docs/03 §3）
+      max-file-size: 50MB
+      max-request-size: 200MB
+    session:
+      cookie:
+        # 同站 BFF：HttpOnly + SameSite，Secure 由部署环境决定（docs/04 §3）
+        http-only: true
+        same-site: lax
+        secure: ${SPECFERRY_COOKIE_SECURE:false}
+
+server:
+  # 默认只绑定回环，由主机反向代理终止 TLS（docs/04 §4.1）；容器内经 SPECFERRY_BIND_ADDRESS=0.0.0.0 放开
+  address: ${SPECFERRY_BIND_ADDRESS:127.0.0.1}
+  port: ${SPECFERRY_PORT:8080}
+  # 工作台只信任已配置代理的转发头；放在 Nginx / Caddy 之后时设为 native
+  forward-headers-strategy: ${SPECFERRY_FORWARD_HEADERS_STRATEGY:none}
+  error:
+    include-message: never
+    include-stacktrace: never
+    include-exception: false
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+  endpoint:
+    health:
+      probes:
+        enabled: true
+      group:
+        # 探针校验迁移、DB 和存储（docs/04 §4.1）：数据库不可达时 readiness 为 DOWN
+        readiness:
+          include: readinessState,db
+
+specferry:
+  data-dir: ${SPECFERRY_DATA_DIR:./data}
+  public-url: ${SPECFERRY_PUBLIC_URL:}
+  docs-url: ${SPECFERRY_DOCS_URL:}
+  crypto:
+    # 服务端数据密钥的信封加密主密钥，Base64 文本；只经环境变量或 Compose secrets 提供
+    master-key: ${SPECFERRY_CRYPTO_MASTER_KEY:}
+  limits:
+    # 资源限额（P1-07）：超限在服务入口拒绝，超大请求由 RequestSizeLimitFilter 直接 413
+    max-import-bytes: ${SPECFERRY_LIMIT_MAX_IMPORT_BYTES:10485760}
+    max-changes: ${SPECFERRY_LIMIT_MAX_CHANGES:2000}
+    max-object-bytes: ${SPECFERRY_LIMIT_MAX_OBJECT_BYTES:1048576}
+    max-snapshot-objects: ${SPECFERRY_LIMIT_MAX_SNAPSHOT_OBJECTS:${specferry.snapshot.max-objects:10000}}
+    max-page-size: ${SPECFERRY_LIMIT_MAX_PAGE_SIZE:100}
+
+springdoc:
+  api-docs:
+    path: /v3/api-docs
+  swagger-ui:
+    # 访问 /docs 会重定向到 Swagger UI（/swagger-ui/index.html）
+    path: /docs
+    url: /v3/api-docs
+    display-request-duration: true
+    persist-authorization: true
+    operations-sorter: method
+    tags-sorter: alpha
+
+logging:
+  pattern:
+    console: "%d{yyyy-MM-dd'T'HH:mm:ss.SSSXXX} %-5level [%15.15t] %-40.40logger{39} [traceId=%X{traceId:-}] : %m%n"

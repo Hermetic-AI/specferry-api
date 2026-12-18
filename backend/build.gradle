@@ -1,0 +1,154 @@
+/*
+ * 契舟 SpecFerry · 根构建。
+ *
+ * 模块通用约定统一写在 configure(modules) 内，模块自身的 build.gradle 只声明插件与依赖。
+ * 依赖方向（docs/00 §4）：apps → tooling → adapters → core → contract，禁止反向；
+ * 每个模块的 checkLayering 任务在 check 时强制校验，根任务 verifyLayering 汇总。
+ */
+import org.gradle.api.artifacts.ProjectDependency
+import org.gradle.api.artifacts.component.ModuleComponentIdentifier
+
+plugins {
+    alias(libs.plugins.spring.boot) apply false
+}
+
+allprojects {
+    group = 'io.specferry'
+    description = 'SpecFerry 契舟 —— 接口契约，双端摆渡'
+}
+
+// core:model 这类嵌套路径会隐式产生 :core、:adapters、:apps、:tooling 容器项目，只有叶子项目才是模块
+def modules = subprojects.findAll { it.childProjects.isEmpty() }
+
+// ---------------------------------------------------------------------------
+// 依赖方向规则
+// 来源：docs/00 §4「应用组装适配器，适配器实现 core 端口，core 禁止引用 Spring、公司包或 UI」
+// ---------------------------------------------------------------------------
+ext.layerRules = [
+        contract: [layers: []],
+        core    : [layers: ['contract', 'core'], springFree: true],
+        adapters: [layers: ['contract', 'core', 'adapters']],
+        tooling : [layers: ['contract', 'core', 'adapters', 'tooling']],
+        testkit : [layers: ['contract', 'core', 'adapters', 'tooling']],
+        apps    : [layers: ['contract', 'core', 'adapters', 'tooling']],
+]
+
+// BOM 只是版本约束，不算「引用 Spring」
+ext.springBomModule = 'spring-boot-dependencies'
+
+String layerOf(String projectPath) {
+    return projectPath.split(':').size() > 2 ? projectPath.split(':')[1] : projectPath.substring(1)
+}
+
+configure(modules) {
+    apply plugin: 'java-library'
+
+    base {
+        archivesName = "specferry-${project.path.substring(1).replace(':', '-')}"
+    }
+
+    java {
+        toolchain {
+            languageVersion = JavaLanguageVersion.of(17)
+        }
+    }
+
+    tasks.withType(JavaCompile).configureEach {
+        options.encoding = 'UTF-8'
+        options.compilerArgs.add('-parameters')
+    }
+
+    tasks.withType(Javadoc).configureEach {
+        options.encoding = 'UTF-8'
+        options.charSet = 'UTF-8'
+        options.addStringOption('Xdoclint:none', '-quiet')
+    }
+
+    tasks.withType(Jar).configureEach {
+        manifest {
+            attributes(
+                    'Implementation-Title': project.name,
+                    'Implementation-Version': project.version,
+            )
+        }
+    }
+
+    tasks.withType(Test).configureEach {
+        useJUnitPlatform()
+        systemProperty 'file.encoding', 'UTF-8'
+        // 测试中禁用发布 worker 后台轮询，避免多个缓存 Spring 上下文的后台线程互相抢认领；
+        // 需要构建的测试显式调用 DocBuildWorker.pollOnce()，生产默认开启。
+        systemProperty 'specferry.docs.scheduler-enabled', 'false'
+        testLogging {
+            events 'skipped', 'failed'
+            exceptionFormat = 'full'
+        }
+    }
+
+    dependencies {
+        // 统一由 Spring Boot BOM 管版本；core 只借它的版本约束，不引入任何 Spring 构件
+        implementation platform(libs.spring.boot.bom)
+        testImplementation 'org.junit.jupiter:junit-jupiter'
+        testImplementation 'org.assertj:assertj-core'
+        testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+    }
+
+    // 在本模块内解析本模块的配置，避免跨项目解析；并行构建下后者不安全
+    def modulePath = project.path
+    // 在配置阶段捕获配置对象，避免执行期访问 task.project（Gradle 10 将移除）
+    def layeringConfigurations = ['compileClasspath', 'runtimeClasspath',
+            'testCompileClasspath', 'testRuntimeClasspath'].collect { confName ->
+        def conf = configurations.findByName(confName)
+        conf != null && conf.canBeResolved ? [confName, conf] : null
+    }.findAll { it != null }
+    tasks.register('checkLayering') {
+        group = 'verification'
+        description = '校验本模块的依赖方向'
+        def rule = layerRules[layerOf(modulePath)]
+        doLast {
+            if (rule == null) {
+                throw new GradleException("${modulePath}: 未登记的分层，请在根构建的 layerRules 中补充")
+            }
+            List<String> violations = []
+            layeringConfigurations.each { entry ->
+                def confName = entry[0]
+                def conf = entry[1]
+                // 模块间依赖读声明，不需要解析
+                def mainScope = !confName.startsWith('test')
+                conf.allDependencies.withType(ProjectDependency).each { dep ->
+                    def targetLayer = layerOf(dep.path)
+                    if (targetLayer == 'apps') {
+                        violations << "${modulePath}: 不得依赖 apps（${dep.path}）"
+                    } else if (targetLayer == 'testkit' && mainScope) {
+                        violations << "${modulePath}: testkit 只能用于测试配置（${confName}）"
+                    } else if (!(targetLayer in rule.layers)) {
+                        violations << "${modulePath}: ${layerOf(modulePath)} 不得依赖 ${targetLayer}（${dep.path}）"
+                    }
+                }
+                // 外部构件需要解析，才能看见传递进来的 Spring 依赖
+                if (rule.springFree) {
+                    conf.incoming.resolutionResult.allComponents.each { component ->
+                        def id = component.id
+                        if (id instanceof ModuleComponentIdentifier
+                                && id.group.startsWith('org.springframework') && id.module != springBomModule) {
+                            violations << "${modulePath}: core 禁止引用 Spring（${id.group}:${id.module}）"
+                        }
+                    }
+                }
+            }
+            if (!violations.isEmpty()) {
+                throw new GradleException("依赖方向校验失败（${modulePath}）：\n  " + violations.unique().join('\n  '))
+            }
+        }
+    }
+
+    tasks.named('check') {
+        dependsOn('checkLayering')
+    }
+}
+
+tasks.register('verifyLayering') {
+    group = 'verification'
+    description = '校验所有模块的依赖方向，以及 core 不引用 Spring 的约束'
+    dependsOn modules.collect { it.tasks.named('checkLayering') }
+}

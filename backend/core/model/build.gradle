@@ -1,0 +1,10 @@
+plugins {
+    id 'java-library'
+}
+
+description = 'IR v1 对象模型：对象身份、种类、协议与摘要'
+
+dependencies {
+    // 规范化与合并以 JSON 树为基础；Jackson 不是 Spring 构件，core 可以直接使用
+    api 'com.fasterxml.jackson.core:jackson-databind'
+}

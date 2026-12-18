@@ -1,0 +1,27 @@
+# Gradle
+.gradle/
+build/
+
+# IDE
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+.classpath
+.project
+.settings/
+
+# 本机运行数据（SPECFERRY_DATA_DIR 默认 ./data）
+data/
+
+# 密钥与本地配置，只提交模板
+deploy/secrets/*
+!deploy/secrets/README.md
+deploy/.env
+*.local.yml
+
+# 日志与系统文件
+*.log
+.DS_Store
+Thumbs.db

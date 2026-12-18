@@ -1,0 +1,7 @@
+plugins {
+    id 'java-library'
+}
+
+description = 'Git 适配：以受控参数调用系统 Git CLI'
+
+// 零第三方依赖：ProcessBuilder + 参数数组（docs/00 ADR-006）

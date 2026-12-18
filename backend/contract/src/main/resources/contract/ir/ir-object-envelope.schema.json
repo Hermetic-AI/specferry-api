@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:specferry:ir:envelope:v1",
+  "title": "SpecFerry IR v1 · 对象外层",
+  "description": "每个对象外层固定 irVersion/id/kind/parentId/orderKey；根目录 parentId 为 null。协议专属字段与 payload 平铺在同一层（见 contract/samples）。类型定义见 docs/01 §2。",
+  "type": "object",
+  "required": ["irVersion", "id", "kind", "orderKey"],
+  "additionalProperties": true,
+  "properties": {
+    "irVersion": {
+      "const": 1
+    },
+    "id": {
+      "description": "UUID v4，小写规范写法",
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "kind": {
+      "description": "对象种类",
+      "enum": ["folder", "operation", "schema", "environment", "example", "test", "scenario", "document", "asset", "settings"]
+    },
+    "parentId": {
+      "description": "父目录 ID；根目录为 null",
+      "type": ["string", "null"],
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    },
+    "orderKey": {
+      "description": "同级排序键",
+      "type": "string"
+    },
+    "protocol": {
+      "description": "operation 的判别字段",
+      "enum": ["http", "sse", "ws", "mcp", "a2a"]
+    }
+  }
+}

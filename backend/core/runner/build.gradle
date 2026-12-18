@@ -1,0 +1,10 @@
+plugins {
+    id 'java-library'
+}
+
+description = '调试执行内核：协议提供方、运行句柄、事件流与执行端口'
+
+dependencies {
+    api project(':core:model')
+    api 'com.fasterxml.jackson.core:jackson-databind'
+}

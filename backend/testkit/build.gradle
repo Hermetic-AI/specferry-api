@@ -1,0 +1,7 @@
+plugins {
+    id 'java-library'
+}
+
+description = '测试套件：SPI 契约、样例仓库与协议假服务的共享夹具'
+
+// 只允许被各模块的测试配置引用，由根构建的 verifyLayering 强制；本模块自身不依赖其他模块

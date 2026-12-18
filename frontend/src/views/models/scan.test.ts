@@ -1,0 +1,46 @@
+import { expect, it } from 'vitest'
+import { scan } from './scan'
+import { inferSchema } from './schema'
+it('Spring MVC + DTO', () => {
+  const r = scan([
+    {
+      name: 'Api.java',
+      text: '@RestController @RequestMapping("/api") class Api { /** 查询 */ @GetMapping("/users/{id}") public User find(){} } class User { /** 姓名 */ private String name; }',
+    },
+  ])
+  expect(r.apis[0]).toMatchObject({ path: '/api/users/{id}', summary: '查询' })
+  expect(r.models.get('User')).toMatchObject({ properties: { name: { description: '姓名' } } })
+  expect(r.refs.has('User')).toBe(true)
+})
+it('FastAPI and Pydantic', () => {
+  const r = scan([
+    {
+      name: 'api.py',
+      text: `class User(BaseModel):
+    name: str = Field(description="姓名")
+
+@app.post("/users", response_model=User)
+def create(user: User):
+    """创建用户"""
+    return user`,
+    },
+  ])
+  expect(r.apis[0]).toMatchObject({
+    path: '/users',
+    summary: '创建用户',
+    contract: {
+      requestBody: {
+        content: { 'application/json': { schema: { $ref: '#/components/schemas/User' } } },
+      },
+    },
+  })
+  expect(r.models.get('User')).toMatchObject({
+    properties: { name: { type: 'string', description: '姓名' } },
+  })
+})
+it('omits values and uncertain array types', () => {
+  expect(inferSchema({ secret: 'abc', mixed: [1, '2'] })).toEqual({
+    type: 'object',
+    properties: { secret: { type: 'string' }, mixed: { type: 'array', items: {} } },
+  })
+})

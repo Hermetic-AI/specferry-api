@@ -1,0 +1,6 @@
+#!/bin/sh
+# 容器内管理命令入口：docker compose exec app /opt/specferry/bin/admin <command>
+# 服务端是 Spring Boot fat jar，改用 PropertiesLauncher 并指定 loader.main 来运行管理工具。
+JAR=/opt/specferry/app/server.jar
+MAIN=io.specferry.apps.server.admin.AdminTool
+exec java -cp "$JAR" -Dloader.main="$MAIN" org.springframework.boot.loader.launch.PropertiesLauncher "$@"

@@ -1,0 +1,54 @@
+plugins {
+    id 'java-library'
+    id 'org.springframework.boot'
+}
+
+description = '服务端组合入口：Spring Boot 模块化单体'
+
+springBoot {
+    buildInfo()
+}
+
+// Flyway / MySQL 驱动由 adapters:mysql 提供（运行时传递可见）；JDBC starter 需编译期可见：
+// docs/04 §3 的本地身份实现（auth 包 JdbcIdentityProvider / JdbcUserDirectory 等）在服务端 JdbcTemplate 直查
+dependencies {
+    implementation project(':contract')
+    implementation project(':core:model')
+    implementation project(':core:policy')
+    implementation project(':adapters:mysql')
+    // OpenAPI 导入导出的格式转换（docs/03 §3）：apps → tooling 依赖方向合法
+    implementation project(':tooling:formats')
+    // 文档站点构建（docs/03 §4.1/§4.2）：worker 用 DocViewBuilder 渲染 doc.json / index.html
+    implementation project(':tooling:docs')
+
+    implementation 'org.springframework.boot:spring-boot-starter-web'
+    implementation 'org.springframework.boot:spring-boot-starter-validation'
+    implementation 'org.springframework.boot:spring-boot-starter-security'
+    implementation 'org.springframework.boot:spring-boot-starter-actuator'
+    implementation 'org.springframework.boot:spring-boot-starter-jdbc'
+    // format=yaml 导出用 YAMLMapper；版本由 Boot BOM 管理
+    implementation 'com.fasterxml.jackson.dataformat:jackson-dataformat-yaml'
+    // spring-security-crypto 的 Argon2PasswordEncoder 依赖 BouncyCastle 提供 Argon2 实现（docs/04 §3）
+    implementation 'org.bouncycastle:bcprov-jdk15to18:1.84'
+    // API 文档页：Swagger UI + /v3/api-docs（Spring Boot 3.5 对应 springdoc 2.8.x）
+    implementation 'org.springdoc:springdoc-openapi-starter-webmvc-ui:2.8.17'
+
+    testImplementation 'org.springframework.boot:spring-boot-starter-test'
+    testImplementation 'org.springframework.security:spring-security-test'
+}
+
+// 交付物只有 bootJar；plain jar 无人消费，关闭以省一次打包
+tasks.named('jar') {
+    enabled = false
+}
+
+// IT 守卫环境变量（SF_IT_MYSQL_*）默认取 shell 环境；沙箱/守护进程可能不继承时，
+// 可用 -DsfIt.mysql.url=… -DsfIt.mysql.user=… -DsfIt.mysql.password=… 显式透传（默认构建不受影响）。
+def itUrl = System.getProperty('sfIt.mysql.url')
+if (itUrl != null) {
+    tasks.withType(Test).configureEach {
+        environment 'SF_IT_MYSQL_URL', itUrl
+        environment 'SF_IT_MYSQL_USER', System.getProperty('sfIt.mysql.user')
+        environment 'SF_IT_MYSQL_PASSWORD', System.getProperty('sfIt.mysql.password')
+    }
+}

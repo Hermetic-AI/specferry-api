@@ -1,0 +1,83 @@
+// ==========================================================================
+// 契舟 SpecFerry · Design Tokens（Less 源文件）
+// 真源：原型 SpecFerry.html 内联 <style> 的变量定义区（1:1 同步，勿造新值）。
+// 主题机制：**body.dark class 覆盖 CSS 自定义属性**（原型无 data-theme），
+//           切换主题 = 在 <body> 上增删 dark class，组件不感知主题。
+// 约定：颜色只通过语义 CSS 变量（--bg/--ink/--text/--muted/--line/--solid 等）使用；
+//       组件里禁止出现裸色值（例外：#rail 深色栏、snippet 深色卡等原型内建反色区）。
+// 字体：原型内嵌 Inter/Jet base64 @font-face 已丢弃（数千行 data URL），
+//       声明保留 'Inter'/'Jet' 字族名，缺失时按栈 fallback 到系统字体。
+// ==========================================================================
+
+// ---------- 字体栈（供组件 @ 引用；全局 font 简写在 base.less 按原型原值输出） ----------
+@font-sans:
+  'Inter',
+  -apple-system,
+  BlinkMacSystemFont,
+  'Segoe UI',
+  'Microsoft YaHei UI',
+  'PingFang SC',
+  'Hiragino Sans GB',
+  'Noto Sans CJK SC',
+  sans-serif;
+@font-mono: 'JetBrains Mono', 'SF Mono', 'Cascadia Mono', 'Roboto Mono', Menlo, Consolas,
+  'Microsoft YaHei', monospace;
+
+// ==========================================================================
+// 主题变量 · Light（默认）：与原型 :root 逐行一致
+// ==========================================================================
+:root {
+  --bg: #fff; // 画布 / 卡片底
+  --soft: #f7f8fc; // 侧栏 / 表头 / 柔和区块底
+  --hover: #eff2f9; // 悬停底 / 弱填充
+  --ink: #161d32; // 标题 / 强文字
+  --text: #343e57; // 正文
+  --muted: #626e86; // 次要文字
+  --faint: #8994ab; // 占位 / 最弱文字
+  --line: #e4e8f1; // 常规分隔线
+  --edge: #d7ddea; // 控件描边
+  --accent: #3058d9; // 强调 / 链接 / 激活文字
+  --solid: #345eef; // 主色实底（主按钮 / 激活态）
+  --light: #e7edff; // 强调色浅底（徽章 / 激活行）
+  --blue: #1c6ea5; // 语义：PUT / WS
+  --string: #7542b7; // 语法：字符串
+  --num: #b15115; // 语法：数字
+  --orange: #b66309; // 语义：POST / 警示计数
+  --red: #d53754; // 语义：DELETE / 错误 / prod
+  --purple: #8341c6; // 语义：SSE / PATCH / MCP
+  --rail: #151e38; // 深色活动栏底（恒暗，不随主题反转）
+  --r: 8px; // 通用圆角
+  --bar: 70px; // 左侧活动栏宽
+  --tree: clamp(244px, 19vw, 308px); // API 树侧栏宽
+  --pad: clamp(19px, 1.85vw, 36px); // 内容区水平留白
+  --mono:
+    Jet, Consolas, 'Microsoft YaHei', monospace; // 等宽栈（Jet 为原型内嵌字体名，缺失时回退 Consolas）
+}
+
+// ==========================================================================
+// 主题变量 · Dark：与原型 body.dark 逐行一致（仅覆盖有变化的变量）
+// ==========================================================================
+body.dark {
+  color-scheme: dark;
+  --solid: #4165e5;
+  --bg: #181e2e;
+  --soft: #121827;
+  --hover: #263048;
+  --ink: #f1f4ff;
+  --text: #d7dff3;
+  --muted: #a6b2cb;
+  --faint: #8e9cb8;
+  --line: #2c364d;
+  --edge: #3a4865;
+  --accent: #95b2ff;
+  --light: #243966;
+  --blue: #77c8ff;
+  --string: #c5a2ff;
+  --num: #ffb078;
+  --orange: #ffb553;
+  --red: #ff7c8c;
+  --purple: #c39afd;
+  --rail: #0d1221;
+}
+
+// 响应式变量覆盖（原型 @media 内 :root 调整 --tree/--bar/--pad）在 base/components/pages 对应断点处 1:1 保留。

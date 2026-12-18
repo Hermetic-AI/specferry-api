@@ -1,0 +1,86 @@
+# 契舟 SpecFerry · 单机 Compose（配置契约见 docs/04 §4.1）。
+#
+# 镜像与程序尚在开发，本文件供 deploy 模块与部署流程校验。使用前：
+#   1. 构建镜像并导出 SPECFERRY_IMAGE（或写入 .env）
+#   2. 在 secrets/ 下准备 db_password、db_root、master_key，见 secrets/README.md
+#   3. 同目录放仅含镜像与域名的 .env
+#
+# 只把应用端口映射到主机回环；数据库不暴露宿主机端口；TLS 由主机上的反向代理终止。
+
+name: specferry
+services:
+  db:
+    image: ${MYSQL_IMAGE:-mysql:8.4}
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: specferry
+      MYSQL_USER: sf_app
+      MYSQL_PASSWORD_FILE: /run/secrets/db_password
+      MYSQL_ROOT_PASSWORD_FILE: /run/secrets/db_root
+    secrets: [db_password, db_root]
+    volumes:
+      - mysql_data:/var/lib/mysql
+    networks: [backend]
+    healthcheck:
+      test: ["CMD-SHELL", "MYSQL_PWD=$$(cat /run/secrets/db_password) mysql -h 127.0.0.1 -u sf_app -D specferry -e 'SELECT 1'"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 30s
+
+  app:
+    image: ${SPECFERRY_IMAGE:?set SPECFERRY_IMAGE to the built server image}
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      # 容器内监听全部接口，宿主机侧仍只映射到回环
+      SPECFERRY_BIND_ADDRESS: 0.0.0.0
+      SPRING_DATASOURCE_URL: jdbc:mysql://db:3306/specferry?connectionTimeZone=UTC&rewriteBatchedStatements=true
+      SPRING_DATASOURCE_USERNAME: sf_app
+      # 密码与主密钥经 secrets 目录以配置树形式注入
+      SPRING_CONFIG_IMPORT: "configtree:/run/secrets/"
+      SPECFERRY_DATA_DIR: /data
+      SPECFERRY_PUBLIC_URL: ${PUBLIC_URL:?set PUBLIC_URL}
+      SPECFERRY_DOCS_URL: ${DOCS_URL:?set DOCS_URL}
+      # 站点经 HTTPS 反向代理对外，Cookie 标记 Secure 并信任代理的转发头
+      SPECFERRY_COOKIE_SECURE: "true"
+      SPECFERRY_FORWARD_HEADERS_STRATEGY: native
+      JAVA_TOOL_OPTIONS: "-Xms256m -Xmx1536m"
+    secrets:
+      - source: db_password
+        target: spring.datasource.password
+      - source: master_key
+        target: specferry.crypto.master-key
+    volumes:
+      - app_data:/data
+    networks: [backend, edge]
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    healthcheck:
+      test: ["CMD", "/opt/specferry/bin/healthcheck"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 60s
+
+volumes:
+  mysql_data: {}
+  app_data: {}
+networks:
+  backend:
+    internal: true
+  edge: {}
+secrets:
+  db_password:
+    file: ./secrets/db_password
+  db_root:
+    file: ./secrets/db_root
+  master_key:
+    file: ./secrets/master_key

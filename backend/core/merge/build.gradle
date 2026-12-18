@@ -1,0 +1,10 @@
+plugins {
+    id 'java-library'
+}
+
+description = '三方合并：基线、本地工作树与平台协作线之间的字段级合并'
+
+dependencies {
+    // core:model 以 api 传递 Jackson，合并直接在 JsonNode 上进行
+    api project(':core:model')
+}

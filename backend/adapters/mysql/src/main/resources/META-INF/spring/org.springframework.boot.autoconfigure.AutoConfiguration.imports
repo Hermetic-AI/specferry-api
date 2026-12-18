@@ -1,0 +1,2 @@
+io.specferry.adapters.mysql.SpecFerryMysqlAutoConfiguration
+io.specferry.adapters.mysql.SpecFerryOutboxAutoConfiguration

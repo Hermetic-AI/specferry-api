@@ -1,0 +1,31 @@
+plugins {
+    id 'java-library'
+}
+
+description = 'MySQL 适配：JDBC 版本存储、Flyway 迁移与 outbox'
+
+dependencies {
+    implementation project(':core:model')
+    // 授权与审计端口（docs/04 §2–§3）：JdbcPolicyProvider / JdbcAuditSink 实现 core 端口
+    implementation project(':core:policy')
+
+    implementation 'org.springframework.boot:spring-boot-starter-jdbc'
+    implementation 'org.flywaydb:flyway-core'
+    implementation 'org.flywaydb:flyway-mysql'
+    // 驱动只在运行期需要；经本模块传递到 apps/server 的运行时 classpath
+    runtimeOnly 'com.mysql:mysql-connector-j'
+
+    // outbox 投递器单元测试用 Mockito 核对 SQL 次数；版本由 Spring Boot BOM 管理
+    testImplementation 'org.mockito:mockito-core'
+}
+
+// IT 守卫环境变量（SF_IT_MYSQL_*）默认取 shell 环境；沙箱/守护进程可能不继承时，
+// 可用 -DsfIt.mysql.url=… -DsfIt.mysql.user=… -DsfIt.mysql.password=… 显式透传（默认构建不受影响）。
+def itUrl = System.getProperty('sfIt.mysql.url')
+if (itUrl != null) {
+    tasks.withType(Test).configureEach {
+        environment 'SF_IT_MYSQL_URL', itUrl
+        environment 'SF_IT_MYSQL_USER', System.getProperty('sfIt.mysql.user')
+        environment 'SF_IT_MYSQL_PASSWORD', System.getProperty('sfIt.mysql.password')
+    }
+}

@@ -1,0 +1,9 @@
+plugins {
+    id 'java-library'
+}
+
+description = '身份、鉴权、目录同步、密钥与审计端口（公司发行版按 SPI 替换）'
+
+dependencies {
+    api project(':core:model')
+}

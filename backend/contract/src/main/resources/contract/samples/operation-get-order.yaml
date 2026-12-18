@@ -1,0 +1,30 @@
+irVersion: 1
+id: 114c65a9-e826-4240-be44-10a729b04e17
+kind: operation
+parentId: 95899cd0-0335-4550-8827-02c77453b220
+orderKey: "a100"
+protocol: http
+contract:
+  method: GET
+  path: /orders/{id}
+  parameters:
+    - {in: path, name: id, required: true, schema: {type: string}}
+  responses:
+    "200":
+      content:
+        application/json:
+          schema: {type: object, properties: {id: {type: string}}}
+manual:
+  summary: 查询订单
+  descriptionFile: ./get-order.md
+execution:
+  baseUrl: "{{baseUrl}}"
+  authRef: "secret:order-read"
+  headers:
+    - {id: h1, name: Accept, value: application/json, enabled: true}
+  pathValues: {id: "1001"}
+  timeoutMs: 15000
+provenance:
+  source: spring
+  key: order-service:findOrder
+extensions: {}

@@ -1,0 +1,23 @@
+// SpecFerry 新协议演示服务 gRPC Proto 定义。
+// 调试台「gRPC」条目：地址填 127.0.0.1:41003，把本文件全文粘贴进「Proto 定义」，
+// 服务选择 specferry.demo.Greeter，方法选 SayHello（一元）或 StreamGreetings（server streaming）。
+syntax = "proto3";
+
+package specferry.demo;
+
+message HelloRequest {
+  string name = 1;
+  string lang = 2;
+}
+
+message HelloReply {
+  string message = 1;
+  int64 at = 2;
+}
+
+service Greeter {
+  // 一元调用
+  rpc SayHello(HelloRequest) returns (HelloReply);
+  // server streaming：每 500ms 推一条，共 3 条
+  rpc StreamGreetings(HelloRequest) returns (stream HelloReply);
+}

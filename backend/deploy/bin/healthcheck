@@ -1,0 +1,6 @@
+#!/bin/sh
+# 容器内健康探针：访问 readiness，校验迁移、DB 与存储是否就绪（docs/04 §4.1）。
+# 任何非 2xx 响应都以非零退出，Compose 据此判定 unhealthy。
+# 基底为 alpine（自带 busybox wget），无需额外工具。
+exec wget -q -O /dev/null \
+  "http://127.0.0.1:${SPECFERRY_PORT:-8080}/actuator/health/readiness"

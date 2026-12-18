@@ -1,0 +1,2397 @@
+openapi: 3.0.3
+info:
+  title: SpecFerry 契舟服务端 API
+  version: 0.1.0
+  description: |
+    契舟 SpecFerry 服务端 HTTP 契约（v1）。覆盖当前已实现的核心端点：元信息、认证、
+    项目/协作线生命周期与只读查询、成员与角色管理、审计查询、变更提交、OpenAPI 导入导出与预览、
+    Git 双向同步、文档站点与发布历史分页。
+
+    ## 兼容策略（v1）
+    - **只增不改**：`/api/v1` 内不删除端点、不改变既有请求/响应字段的类型与语义；新增字段一律可选，
+      客户端必须忽略未知字段。
+    - **弃用字段标注**：需要淘汰的字段在 OpenAPI 中标记 `deprecated: true`，并在至少一个次版本内继续返回；
+      移除只发生在新的 API 版本路径（`/api/v2`）。
+    - **错误码稳定**：`ApiError.code` 为稳定契约（见 `docs/api/error-codes.md`），只增不删、不改语义；
+      客户端按 `code` 分支，不解析 `message` 文案。
+    - **幂等**：变更提交、OpenAPI 导入、建站与建发布接受 `Idempotency-Key`（UUID）请求头；
+      同键同体重放原结果，同键异体返回 409 `IDEM_KEY_CONFLICT`。
+    - **分页**：分页端点统一返回 `{items, total, page, size}`；`page` 从 0 起，`size` 超过服务端上限时
+      收敛到上限（默认上限 100）。`GET /api/v1/sites/{siteId}` 保留返回全部发布的旧行为以兼容既有客户端，
+      发布较多时推荐使用 `GET /api/v1/sites/{siteId}/releases`。
+    - **资源限额**：`specferry.limits.*` 控制导入文档字节数、单次变更条数、单对象字节数、对象总数与页大小；
+      超限由服务层返回 422 `VALIDATION_FAILED`（`errors[].field` 指明 `document` / `changes` / `changes[i].object`），
+      带 `Content-Length` 且超过导入上限 2 倍的写请求由请求体硬闸直接返回 413 `PAYLOAD_TOO_LARGE`。
+    - **认证与 CSRF**：除 `/api/v1/meta`、`/api/v1/auth/login`、`/api/v1/auth/bootstrap`、`/actuator/health/**`
+      外均需登录会话 Cookie；写请求需同时携带 CSRF Cookie `XSRF-TOKEN` 与请求头 `X-XSRF-TOKEN`
+      （`/api/v1/auth/login`、`/api/v1/auth/bootstrap` 免 CSRF）。
+    - **预留能力**：信封加密（`specferry.crypto.master-key`）当前为预留能力，未对业务数据启用加密，
+      见 `docs/api/envelope-crypto.md`。
+    - **会话与限速**：登录成功轮换会话 ID；会话受空闲/绝对超时与撤销约束；登录限速按 IP+用户名与 IP 全局双维度生效。
+  license:
+    name: Proprietary
+servers:
+  - url: http://127.0.0.1:8080
+    description: 本地默认（仅绑定回环，由反向代理终止 TLS）
+tags:
+  - name: meta
+    description: 服务元信息
+  - name: auth
+    description: 认证与会话
+  - name: projects
+    description: 项目与协作线生命周期及只读查询
+  - name: members
+    description: 项目成员、角色与有效权限来源
+  - name: audits
+    description: 审计事件分页查询
+  - name: changes
+    description: 变更提交（唯一写入口）
+  - name: import-export
+    description: OpenAPI 导入导出与预览
+  - name: sync
+    description: Git 双向同步协议
+  - name: docs
+    description: 文档站点与发布
+  - name: actuator
+    description: 健康探针与运行指标
+security:
+  - cookieAuth: []
+paths:
+  /api/v1/meta:
+    get:
+      tags: [meta]
+      summary: 服务元信息（匿名可访问）
+      operationId: getMeta
+      security: []
+      responses:
+        '200':
+          description: 产品名、服务端版本与 API 路径版本
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MetaResponse'
+  /api/v1/auth/bootstrap:
+    post:
+      tags: [auth]
+      summary: 兑换一次性引导码，创建实例管理员（匿名、免 CSRF）
+      operationId: bootstrap
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BootstrapRequest'
+      responses:
+        '200':
+          description: 创建的管理员
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MeResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          description: 实例已完成初始化（BOOTSTRAP_ALREADY_DONE）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+  /api/v1/auth/login:
+    post:
+      tags: [auth]
+      summary: 登录（匿名、免 CSRF），成功下发 HttpOnly 会话 Cookie
+      operationId: login
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: 当前用户信息；同时建立会话并轮换会话 ID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MeResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          description: 登录失败次数触发限速锁定（TOO_MANY_ATTEMPTS）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+  /api/v1/auth/me:
+    get:
+      tags: [auth]
+      summary: 当前登录用户
+      operationId: getMe
+      responses:
+        '200':
+          description: 当前用户信息
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MeResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /api/v1/auth/logout:
+    post:
+      tags: [auth]
+      summary: 登出（会话失效，幂等）
+      operationId: logout
+      responses:
+        '200':
+          description: 确认
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LogoutResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+  /api/v1/projects:
+    get:
+      tags: [projects]
+      summary: 当前主体可访问的项目列表（默认排除归档项目）
+      operationId: listProjects
+      responses:
+        '200':
+          description: 项目列表（无权限或已归档项目不出现）
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ProjectView'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    post:
+      tags: [projects]
+      summary: 创建项目并原子创建默认协作线 main
+      operationId: createProject
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [slug]
+              properties:
+                workspaceId:
+                  type: string
+                  format: uuid
+                  description: 可选；省略时取当前用户首个 ACTIVE 成员空间（优先 default）
+                slug:
+                  type: string
+                  maxLength: 128
+                displayName:
+                  type: string
+                  maxLength: 255
+      responses:
+        '200':
+          description: 已创建项目与默认协作线（含 rev=0/rootHash）
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  projectId: { type: string, format: uuid }
+                  workspaceId: { type: string, format: uuid }
+                  slug: { type: string }
+                  displayName: { type: string }
+                  defaultLineId: { type: string, format: uuid }
+                  defaultLineName: { type: string }
+                  rev: { type: integer, format: int64 }
+                  rootHash: { type: string }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: 同空间 slug 已存在（PROJECT_CONFLICT）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+  /api/v1/projects/{projectId}:
+    patch:
+      tags: [projects]
+      summary: 修改项目展示名或 slug
+      operationId: updateProject
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                slug: { type: string }
+                displayName: { type: string }
+      responses:
+        '200':
+          description: 更新后的项目
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProjectView'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: slug 冲突（PROJECT_CONFLICT）或项目已归档（PROJECT_ARCHIVED）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+  /api/v1/projects/{projectId}/archive:
+    post:
+      tags: [projects]
+      summary: 归档项目并返回关联同步绑定/发布任务统计
+      operationId: archiveProject
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+      responses:
+        '200':
+          description: 归档结果
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  projectId: { type: string, format: uuid }
+                  archivedAt: { type: string, format: date-time }
+                  syncBindingCount: { type: integer }
+                  releaseCount: { type: integer }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/projects/{projectId}/restore:
+    post:
+      tags: [projects]
+      summary: 恢复已归档项目
+      operationId: restoreProject
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+      responses:
+        '200':
+          description: 恢复后的项目
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProjectView'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/projects/{projectId}/lines:
+    get:
+      tags: [projects]
+      summary: 项目协作线列表（默认排除归档线）
+      operationId: listLines
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+        - name: includeArchived
+          in: query
+          required: false
+          schema:
+            type: boolean
+            default: false
+      responses:
+        '200':
+          description: 协作线列表（空项目返回空数组）
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/LineView'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: 项目已归档（PROJECT_ARCHIVED）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+    post:
+      tags: [projects]
+      summary: 在项目下创建协作线
+      operationId: createLine
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, maxLength: 128 }
+      responses:
+        '200':
+          description: 创建的协作线
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LineView'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: 协作线重名/ID 冲突（LINE_CONFLICT）或项目已归档（PROJECT_ARCHIVED）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+  /api/v1/projects/{projectId}/lines/{lineId}:
+    patch:
+      tags: [projects]
+      summary: 协作线改名
+      operationId: renameLine
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+        - $ref: '#/components/parameters/LineId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, maxLength: 128 }
+      responses:
+        '200':
+          description: 更新后的协作线
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LineView'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: 重名（LINE_CONFLICT）或协作线/项目已归档（LINE_ARCHIVED/PROJECT_ARCHIVED）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+  /api/v1/projects/{projectId}/lines/{lineId}/archive:
+    post:
+      tags: [projects]
+      summary: 归档协作线
+      operationId: archiveLine
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+        - $ref: '#/components/parameters/LineId'
+      responses:
+        '200':
+          description: 归档后的协作线
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LineView'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/projects/{projectId}/members/roles:
+    get:
+      tags: [members]
+      summary: 查询项目所属空间的角色与权限（需 member.manage）
+      operationId: listGrantableRoles
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+      responses:
+        '200':
+          description: 按角色编码排序的可授予角色
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  required: [code, actions]
+                  properties:
+                    code:
+                      type: string
+                    actions:
+                      type: array
+                      items:
+                        type: string
+        '403':
+          description: 无成员管理权限
+  /api/v1/projects/{projectId}/members:
+    get:
+      tags: [members]
+      summary: 项目成员列表（含角色绑定与有效权限）
+      operationId: listMembers
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+      responses:
+        '200':
+          description: 成员列表
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: object
+                  additionalProperties: true
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    post:
+      tags: [members]
+      summary: 授予项目成员角色
+      operationId: grantMember
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, roleCode]
+              properties:
+                username: { type: string }
+                roleCode: { type: string }
+                expiresAt: { type: string, format: date-time, nullable: true }
+      responses:
+        '200':
+          description: 成员视图
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: 最后一个管理员保护（LAST_ADMIN_PROTECTED）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+  /api/v1/projects/{projectId}/members/{userId}:
+    patch:
+      tags: [members]
+      summary: 调整项目成员角色
+      operationId: updateMember
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+        - name: userId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [roleCode]
+              properties:
+                roleCode: { type: string }
+                expiresAt: { type: string, format: date-time, nullable: true }
+      responses:
+        '200':
+          description: 成员视图
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: 最后一个管理员保护（LAST_ADMIN_PROTECTED）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+    delete:
+      tags: [members]
+      summary: 移除项目成员（仅删项目作用域绑定）
+      operationId: removeMember
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+        - name: userId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: 移除结果
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: 最后一个管理员保护（LAST_ADMIN_PROTECTED）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+  /api/v1/projects/{projectId}/members/{userId}/effective-permissions:
+    get:
+      tags: [members]
+      summary: 解释成员有效权限来源
+      operationId: effectivePermissions
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+        - name: userId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: action
+          in: query
+          required: false
+          schema: { type: string }
+      responses:
+        '200':
+          description: 有效权限动作与来源角色/作用域
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/audits:
+    get:
+      tags: [audits]
+      summary: 审计事件分页查询
+      operationId: listAudits
+      parameters:
+        - { name: projectId, in: query, schema: { type: string, format: uuid } }
+        - { name: workspaceId, in: query, schema: { type: string, format: uuid } }
+        - { name: actorId, in: query, schema: { type: string, format: uuid } }
+        - { name: action, in: query, schema: { type: string } }
+        - { name: resourceType, in: query, schema: { type: string } }
+        - { name: resourceId, in: query, schema: { type: string } }
+        - { name: traceId, in: query, schema: { type: string } }
+        - { name: from, in: query, schema: { type: string, format: date-time } }
+        - { name: to, in: query, schema: { type: string, format: date-time } }
+        - { name: page, in: query, schema: { type: integer, minimum: 0, default: 0 } }
+        - { name: size, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 20 } }
+      responses:
+        '200':
+          description: 审计分页结果 {items,total,page,size}
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, total, page, size]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: true
+                  total: { type: integer, format: int64 }
+                  page: { type: integer }
+                  size: { type: integer }
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+  /api/v1/projects/{projectId}/capabilities:
+    get:
+      tags: [projects]
+      summary: 当前主体对项目生效的权限动作
+      operationId: getCapabilities
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+      responses:
+        '200':
+          description: 权限动作列表（按钮显隐据此派生，写入时服务端仍重新校验）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CapabilitiesResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/projects/{projectId}/lines/{lineId}/snapshot:
+    get:
+      tags: [projects]
+      summary: 协作线固定版本快照
+      description: |
+        首次取页可省略 rev，随后使用首屏返回的 rev 和累计对象数作为 offset，直到返回不足 limit 条。
+        按 orderKey 的 UTF-8 字节序和对象 ID 升序排列，合并后校验根摘要。
+        specferry.limits.max-snapshot-objects 限制单页大小。未指定 limit 时限制全量，超出返回 422。
+      operationId: getSnapshot
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+        - $ref: '#/components/parameters/LineId'
+        - name: rev
+          in: query
+          required: false
+          description: 目标版本；省略取最新水位
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+        - name: offset
+          in: query
+          required: false
+          description: 对象分页偏移（可选）
+          schema:
+            type: integer
+            minimum: 0
+        - name: limit
+          in: query
+          required: false
+          description: 对象分页上限（可选）
+          schema:
+            type: integer
+            minimum: 1
+        - name: If-None-Match
+          in: header
+          required: false
+          description: 快照 ETag（根摘要；分页时附带 offset/limit 后缀），命中返回 304
+          schema:
+            type: string
+      responses:
+        '200':
+          description: 版本号、根摘要与对象列表；响应头 ETag 取根摘要
+          headers:
+            ETag:
+              schema: { type: string }
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SnapshotResponse'
+        '304':
+          description: If-None-Match 命中，快照未变化
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: 项目/协作线已归档（PROJECT_ARCHIVED/LINE_ARCHIVED）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+  /api/v1/projects/{projectId}/lines/{lineId}/changes:
+    post:
+      tags: [changes]
+      summary: 提交一次变更（唯一写入口）
+      description: |
+        幂等键必填。同键同体返回原 revision 与原提交根摘要（`replay=true`）；同键异体 409 `IDEM_KEY_CONFLICT`。
+        单次操作条数上限 `specferry.limits.max-changes`（默认 2000），单个 Upsert 对象序列化字节上限
+        `specferry.limits.max-object-bytes`（默认 1 MiB），超限 422 `VALIDATION_FAILED`。
+      operationId: submitChanges
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+        - $ref: '#/components/parameters/LineId'
+        - $ref: '#/components/parameters/IdempotencyKeyRequired'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChangeRequest'
+      responses:
+        '200':
+          description: 生效或幂等重放的 revision 与根摘要
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ChangeResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+  /api/v1/projects/{projectId}/lines/{lineId}/import/openapi:
+    post:
+      tags: [import-export]
+      summary: 导入 OpenAPI 3.x 文档为一次变更提交
+      description: |
+        请求体为原始文档字节（JSON 或 YAML，按内容自动探测，Content-Type 不参与判定）。
+        文档字节上限 `specferry.limits.max-import-bytes`（默认 10 MiB）、解析对象总数上限
+        `specferry.limits.max-snapshot-objects`（默认 10000）、单对象字节上限 `specferry.limits.max-object-bytes`
+        （默认 1 MiB），超限 422 `VALIDATION_FAILED`（`errors[].field=document`）；带 Content-Length
+        超过导入上限 2 倍的请求直接 413 `PAYLOAD_TOO_LARGE`。blocked 级损失默认 422 拒绝，
+        `allowLossy=true` 时允许并在响应 `warning` 提示。
+        默认要求同时回传预览的 expectedRev 和 planToken。迁移期间启用
+        specferry.import.allow-legacy-unreviewed 时允许同时省略，两种入口均在固定版本上计划和提交。
+        已成功的同主体、同键、同文档重试优先返回原结果。
+      operationId: importOpenApi
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+        - $ref: '#/components/parameters/LineId'
+        - $ref: '#/components/parameters/IdempotencyKeyRequired'
+        - name: allowLossy
+          in: query
+          required: false
+          description: 是否允许存在 blocked 级损失时继续导入
+          schema:
+            type: boolean
+            default: false
+        - name: expectedRev
+          in: query
+          required: true
+          description: 预览基准水位。提供时当前 head 不等于该值返回 409 EXPECTED_REV_MISMATCH
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+        - name: planToken
+          in: query
+          required: true
+          description: 预览返回的计划令牌。基准或合并计划漂移返回 409 EXPECTED_REV_MISMATCH
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: string
+              format: binary
+          application/yaml:
+            schema:
+              type: string
+              format: binary
+      responses:
+        '200':
+          description: revision、导入统计、损失报告与警告
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImportOpenApiResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+  /api/v1/projects/{projectId}/lines/{lineId}/import/openapi/preview:
+    post:
+      tags: [import-export]
+      summary: 导入预览（dry-run，不写库）
+      description: 与导入共用合并计划与限额（文档大小、对象总数、单对象大小），不写库、不需要幂等键。
+      operationId: previewImportOpenApi
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+        - $ref: '#/components/parameters/LineId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: string
+              format: binary
+          application/yaml:
+            schema:
+              type: string
+              format: binary
+      responses:
+        '200':
+          description: 基准水位、候选变更、冲突与损失报告
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImportPreview'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+  /api/v1/projects/{projectId}/lines/{lineId}/export/openapi:
+    get:
+      tags: [import-export]
+      summary: 导出协作线为 OpenAPI 文档
+      operationId: exportOpenApi
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+        - $ref: '#/components/parameters/LineId'
+        - name: format
+          in: query
+          required: false
+          description: 输出格式
+          schema:
+            type: string
+            enum: [json, yaml]
+            default: json
+      responses:
+        '200':
+          description: 文档文本；Content-Disposition 为附件 openapi.json / openapi.yaml
+          headers:
+            Content-Disposition:
+              schema:
+                type: string
+              description: attachment; filename="openapi.json" 或 "openapi.yaml"
+            X-Specferry-Export-Warnings:
+              schema:
+                type: integer
+              description: 存在 blocked 级导出损失时的条目数（仍正常返回文档）
+          content:
+            application/json:
+              schema:
+                type: string
+            application/yaml:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+  /api/v1/sync/bindings:
+    post:
+      tags: [sync]
+      summary: 建立 Git 同步绑定（幂等）
+      operationId: createSyncBinding
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SyncBindingRequest'
+      responses:
+        '200':
+          description: 绑定视图（含基线与代次）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SyncBindingResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+    get:
+      tags: [sync]
+      summary: 列出项目（及可选协作线）下的绑定（含已禁用）
+      operationId: listSyncBindings
+      parameters:
+        - name: projectId
+          in: query
+          required: true
+          schema:
+            type: string
+            format: uuid
+        - name: lineId
+          in: query
+          required: false
+          description: 省略时列出项目全部绑定
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: 绑定列表
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/SyncBindingResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/sync/bindings/{bindingId}:
+    get:
+      tags: [sync]
+      summary: 获取指定同步绑定
+      operationId: getSyncBinding
+      parameters:
+        - $ref: '#/components/parameters/BindingId'
+      responses:
+        '200':
+          description: 绑定详情
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SyncBindingResponse'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    patch:
+      tags: [sync]
+      summary: 更新同步目标，重置基线并递增代次
+      operationId: updateSyncBinding
+      parameters:
+        - $ref: '#/components/parameters/BindingId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              anyOf:
+                - required: [ref]
+                - required: [subdir]
+              properties:
+                ref:
+                  type: string
+                  minLength: 1
+                subdir:
+                  type: string
+      responses:
+        '200':
+          description: 更新后的绑定，目标未变化时保留基线
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SyncBindingResponse'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+    delete:
+      tags: [sync]
+      summary: 禁用（解绑）一个绑定（幂等）
+      operationId: disableSyncBinding
+      parameters:
+        - $ref: '#/components/parameters/BindingId'
+      responses:
+        '200':
+          description: 禁用后的绑定视图
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SyncBindingResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/sync/bindings/{bindingId}/disable:
+    post:
+      tags: [sync]
+      summary: 禁用（解绑）一个绑定（POST 形态，便于不便发送 DELETE 的客户端）
+      operationId: disableSyncBindingPost
+      parameters:
+        - $ref: '#/components/parameters/BindingId'
+      responses:
+        '200':
+          description: 禁用后的绑定视图
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SyncBindingResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/sync/plan:
+    post:
+      tags: [sync]
+      summary: 生成同步计划（冻结远端水位，返回差量与防漂移令牌）
+      operationId: planSync
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SyncPlanRequest'
+      responses:
+        '200':
+          description: 同步计划
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SyncPlanResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+  /api/v1/sync/apply:
+    post:
+      tags: [sync]
+      summary: 应用一次同步（单事务落库，返回服务端独立计算的 revision 与根摘要）
+      operationId: applySync
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SyncApplyRequest'
+      responses:
+        '200':
+          description: revision、根摘要与是否幂等重放
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: '#/components/schemas/ChangeResponse'
+                  - type: object
+                    required: [bindingId]
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+  /api/v1/sync/ack:
+    post:
+      tags: [sync]
+      summary: 确认一次已提交的 run（推进绑定基线并递增代次，幂等）
+      operationId: ackSync
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SyncAckRequest'
+      responses:
+        '200':
+          description: 新基线下的绑定视图
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SyncBindingResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+  /api/v1/sync/runs/{runId}:
+    get:
+      tags: [sync]
+      summary: 按 runId 查询同步 run（崩溃恢复入口）
+      operationId: getSyncRun
+      parameters:
+        - $ref: '#/components/parameters/RunId'
+      responses:
+        '200':
+          description: run 视图
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SyncRunResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/sync/runs/{runId}/abandon:
+    post:
+      tags: [sync]
+      summary: 放弃一个待确认 run（PLANNED/DB_APPLIED → ABANDONED）
+      operationId: abandonSyncRun
+      parameters:
+        - $ref: '#/components/parameters/RunId'
+      responses:
+        '200':
+          description: 放弃后的 run 视图
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SyncRunResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+  /api/v1/projects/{projectId}/sites:
+    post:
+      tags: [docs]
+      summary: 创建文档站点（P0 只支持 MEMBERS 受众）
+      operationId: createDocSite
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+        - $ref: '#/components/parameters/IdempotencyKeyOptional'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DocCreateSiteRequest'
+      responses:
+        '200':
+          description: 站点视图（lockVersion 从 0 起）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocSiteResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+    get:
+      tags: [docs]
+      summary: 项目的站点列表
+      operationId: listDocSites
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+      responses:
+        '200':
+          description: 站点列表，创建时间升序
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/DocSiteResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/sites/{siteId}:
+    get:
+      tags: [docs]
+      summary: 站点详情（站点 + 全部发布，兼容旧客户端）
+      description: 保持返回全部发布的旧行为；发布较多时推荐使用 GET /api/v1/sites/{siteId}/releases 分页端点。
+      operationId: getDocSiteDetail
+      parameters:
+        - $ref: '#/components/parameters/SiteId'
+      responses:
+        '200':
+          description: 站点与其全部发布
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocSiteDetailResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/sites/{siteId}/releases:
+    get:
+      tags: [docs]
+      summary: 站点发布历史分页（P1-07）
+      operationId: listDocReleases
+      parameters:
+        - $ref: '#/components/parameters/SiteId'
+        - name: page
+          in: query
+          required: false
+          description: 页码，从 0 起
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+        - name: size
+          in: query
+          required: false
+          description: 页大小，默认 20，超过服务端上限（specferry.limits.max-page-size，默认 100）时收敛到上限
+          schema:
+            type: integer
+            minimum: 1
+            default: 20
+      responses:
+        '200':
+          description: 发布分页结果
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocReleasePageResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+    post:
+      tags: [docs]
+      summary: 创建一次发布（QUEUED，等待构建 worker 认领）
+      operationId: createDocRelease
+      parameters:
+        - $ref: '#/components/parameters/SiteId'
+        - $ref: '#/components/parameters/IdempotencyKeyOptional'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DocCreateReleaseRequest'
+      responses:
+        '200':
+          description: 发布视图
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocReleaseResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+  /api/v1/sites/{siteId}/rollback:
+    post:
+      tags: [docs]
+      summary: 回滚站点到历史 READY 发布
+      operationId: rollbackDocSite
+      parameters:
+        - $ref: '#/components/parameters/SiteId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DocRollbackRequest'
+      responses:
+        '200':
+          description: 切换后的站点视图
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocSiteResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+  /api/v1/sites/{siteId}/releases/{releaseId}/retry:
+    post:
+      tags: [docs]
+      summary: 人工重试 FAILED 发布
+      description: 仅 FAILED 可重试；CAS 校验站点 lock_version，推进 publish_seq 并重置 build_attempt=0 后重新入队。
+      operationId: retryDocRelease
+      parameters:
+        - $ref: '#/components/parameters/SiteId'
+        - name: releaseId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DocReleaseActionRequest'
+      responses:
+        '200':
+          description: 重新入队的发布视图
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocReleaseResponse'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /api/v1/sites/{siteId}/releases/{releaseId}/cancel:
+    post:
+      tags: [docs]
+      summary: 人工取消 QUEUED/BUILDING 发布
+      description: CAS 校验站点 lock_version，推进 publish_seq 并把目标意图回退到当前发布，随后将发布置为 FAILED。
+      operationId: cancelDocRelease
+      parameters:
+        - $ref: '#/components/parameters/SiteId'
+        - name: releaseId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DocReleaseActionRequest'
+      responses:
+        '200':
+          description: 取消后的发布视图（FAILED，error=人工取消）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DocReleaseResponse'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /api/v1/projects/{projectId}/outbox:
+    get:
+      tags: [projects]
+      summary: 查询项目 outbox 积压/失败事件（运维入口）
+      operationId: listOutboxEvents
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+        - name: state
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [PENDING, LEASED, DISPATCHED, OBSERVED, FAILED]
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+      responses:
+        '200':
+          description: outbox 事件列表（rev 降序）
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/OutboxEventView'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /api/v1/projects/{projectId}/outbox/{eventId}/retry:
+    post:
+      tags: [projects]
+      summary: 重放 FAILED outbox 事件
+      description: 重置 attempt/wait_attempt 与租约后回 PENDING，由投递器重新派发；仅 FAILED 允许。
+      operationId: retryOutboxEvent
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+        - name: eventId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: 重放后的 outbox 事件视图
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OutboxEventView'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+  /api/v1/sites/{siteId}/content:
+    get:
+      tags: [docs]
+      summary: 读取站点当前发布的 doc.json（成员站内容）
+      operationId: getDocContent
+      parameters:
+        - $ref: '#/components/parameters/SiteId'
+      responses:
+        '200':
+          description: doc.json 原文
+          content:
+            application/json:
+              schema:
+                type: object
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: 站点当前发布未就绪（RELEASE_NOT_READY）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+  /api/v1/sites/{siteId}/index.html:
+    get:
+      tags: [docs]
+      summary: 读取站点当前发布的整页 HTML
+      operationId: getDocIndexHtml
+      parameters:
+        - $ref: '#/components/parameters/SiteId'
+      responses:
+        '200':
+          description: index.html 原文（UTF-8 text/html）
+          content:
+            text/html:
+              schema:
+                type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: 站点当前发布未就绪（RELEASE_NOT_READY）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+  /actuator/health:
+    get:
+      tags: [actuator]
+      summary: 健康探针（匿名可访问）
+      operationId: health
+      security: []
+      responses:
+        '200':
+          description: 健康状态（含 readiness 分组 /actuator/health/readiness）
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: UP
+  /actuator/metrics:
+    get:
+      tags: [actuator]
+      summary: 运行指标列表（需登录；P2-03 暴露业务指标）
+      operationId: listMetrics
+      responses:
+        '200':
+          description: 可用指标名列表；包含 specferry.outbox.backlog、specferry.docs.queued 等业务指标
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  names:
+                    type: array
+                    items:
+                      type: string
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+components:
+  securitySchemes:
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: JSESSIONID
+      description: 登录后下发的 HttpOnly 会话 Cookie
+    csrfCookie:
+      type: apiKey
+      in: cookie
+      name: XSRF-TOKEN
+      description: 写请求需回传同名值到请求头 X-XSRF-TOKEN（登录/引导端点免 CSRF）
+  parameters:
+    ProjectId:
+      name: projectId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    LineId:
+      name: lineId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    SiteId:
+      name: siteId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    BindingId:
+      name: bindingId
+      in: path
+      required: true
+      schema:
+        type: string
+    RunId:
+      name: runId
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    IdempotencyKeyRequired:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: 幂等键（UUID）；同键同体重放原结果，同键异体 409 IDEM_KEY_CONFLICT
+      schema:
+        type: string
+        format: uuid
+    IdempotencyKeyOptional:
+      name: Idempotency-Key
+      in: header
+      required: false
+      description: 可选幂等键（UUID）；提供时同键同体返回原结果，同键异体 409 IDEM_KEY_CONFLICT
+      schema:
+        type: string
+        format: uuid
+  responses:
+    Unauthorized:
+      description: 未认证或会话失效（UNAUTHENTICATED）
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    Forbidden:
+      description: 无权限或 CSRF 校验失败（FORBIDDEN）
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    NotFound:
+      description: 资源不存在或无权知道存在性（NOT_FOUND）
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    Conflict:
+      description: 冲突（EXPECTED_REV_MISMATCH / OBJECT_DIGEST_MISMATCH / IDEM_KEY_CONFLICT / BASE_EXPIRED / DOC_CONFLICT / RELEASE_NOT_READY）
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    ValidationError:
+      description: 输入校验失败或业务规则拒绝（VALIDATION_FAILED / MALFORMED_REQUEST / OBJECT_NOT_FOUND）
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+    PayloadTooLarge:
+      description: 请求体超过大小上限（PAYLOAD_TOO_LARGE）
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiError'
+  schemas:
+    ApiError:
+      type: object
+      required: [code, message, timestamp, errors]
+      properties:
+        code:
+          type: string
+          description: 稳定错误码，见 docs/api/error-codes.md
+          example: VALIDATION_FAILED
+        message:
+          type: string
+          description: 面向人的说明，不包含内部细节
+        traceId:
+          type: string
+          description: 请求追踪 ID（32 位十六进制），用于排障关联日志
+        timestamp:
+          type: string
+          format: date-time
+        errors:
+          type: array
+          items:
+            $ref: '#/components/schemas/FieldError'
+    FieldError:
+      type: object
+      required: [field, code]
+      properties:
+        field:
+          type: string
+          example: changes[0].object
+        code:
+          type: string
+          description: 约束名（如 NotBlank）或服务层规则码 Invalid
+          example: Invalid
+        message:
+          type: string
+    MetaResponse:
+      type: object
+      required: [name, version, apiVersion]
+      properties:
+        name:
+          type: string
+          example: specferry
+        version:
+          type: string
+          example: 0.1.0-SNAPSHOT
+        apiVersion:
+          type: string
+          example: v1
+    BootstrapRequest:
+      type: object
+      required: [code, username, password, displayName]
+      properties:
+        code:
+          type: string
+        username:
+          type: string
+          pattern: '^[A-Za-z0-9._-]{2,64}$'
+        password:
+          type: string
+          minLength: 3
+          maxLength: 128
+        displayName:
+          type: string
+          maxLength: 255
+    LoginRequest:
+      type: object
+      required: [username, password]
+      properties:
+        username:
+          type: string
+        password:
+          type: string
+    MeResponse:
+      type: object
+      required: [userId, displayName, username]
+      properties:
+        userId:
+          type: string
+          format: uuid
+        displayName:
+          type: string
+        username:
+          type: string
+    LogoutResponse:
+      type: object
+      required: [ok]
+      properties:
+        ok:
+          type: boolean
+    ProjectView:
+      type: object
+      required: [projectId, workspaceId, slug, displayName]
+      properties:
+        projectId:
+          type: string
+          format: uuid
+        workspaceId:
+          type: string
+          format: uuid
+        slug:
+          type: string
+        displayName:
+          type: string
+    LineView:
+      type: object
+      required: [lineId, name, rev, rootHash]
+      properties:
+        lineId:
+          type: string
+          format: uuid
+        name:
+          type: string
+        rev:
+          type: integer
+          format: int64
+        rootHash:
+          type: string
+          description: 64 位十六进制 SHA-256 根摘要
+    CapabilitiesResponse:
+      type: object
+      required: [projectId, actions]
+      properties:
+        projectId:
+          type: string
+          format: uuid
+        actions:
+          type: array
+          items:
+            type: string
+          description: 生效的权限动作列表（如 contract.read / contract.write / manual.write / test.write / docs.publish / project.sync）
+    SnapshotResponse:
+      type: object
+      required: [projectId, lineId, rev, rootHash, objects]
+      properties:
+        projectId:
+          type: string
+          format: uuid
+        lineId:
+          type: string
+          format: uuid
+        rev:
+          type: integer
+          format: int64
+        rootHash:
+          type: string
+        objects:
+          type: array
+          items:
+            $ref: '#/components/schemas/SnapshotObject'
+    SnapshotObject:
+      type: object
+      required: [digest, object]
+      properties:
+        digest:
+          type: string
+        object:
+          type: object
+          additionalProperties: true
+          description: 扁平 IR 对象（含 irVersion/id/kind/parentId/orderKey 等）
+    ChangeRequest:
+      type: object
+      required: [expectedRev, changes]
+      properties:
+        expectedRev:
+          type: integer
+          format: int64
+          minimum: 0
+        changes:
+          type: array
+          minItems: 1
+          maxItems: 2000
+          items:
+            $ref: '#/components/schemas/ChangeItem'
+    ChangeItem:
+      type: object
+      required: [op]
+      properties:
+        op:
+          type: string
+          enum: [upsert, delete]
+        object:
+          type: object
+          additionalProperties: true
+          description: op=upsert 时必填的扁平 IR 对象
+        id:
+          type: string
+          format: uuid
+          description: op=delete 时必填的目标对象 ID
+        ifDigest:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: 可选前置摘要（64 位十六进制）
+    ChangeResponse:
+      type: object
+      required: [rev, rootHash, replay, currentRev, currentRootHash]
+      properties:
+        bindingId:
+          type: string
+          format: uuid
+          description: 同步应用时返回所属绑定，普通变更不返回
+        rev:
+          type: integer
+          format: int64
+          description: 本次提交（或幂等重放的原）revision
+        rootHash:
+          type: string
+        replay:
+          type: boolean
+          description: 是否幂等重放
+        currentRev:
+          type: integer
+          format: int64
+          description: 响应时的当前水位
+        currentRootHash:
+          type: string
+    ImportOpenApiResponse:
+      type: object
+      required: [rev, rootHash, replay, counts, losses, noop]
+      properties:
+        rev:
+          type: integer
+          format: int64
+        rootHash:
+          type: string
+        replay:
+          type: boolean
+        counts:
+          $ref: '#/components/schemas/ImportCounts'
+        losses:
+          type: array
+          items:
+            $ref: '#/components/schemas/LossView'
+        warning:
+          type: string
+          nullable: true
+        noop:
+          type: boolean
+          description: 无对象变化（不增版）
+    ImportCounts:
+      type: object
+      required: [operations, schemas, folders, hasSettings]
+      properties:
+        operations:
+          type: integer
+        schemas:
+          type: integer
+        folders:
+          type: integer
+        hasSettings:
+          type: boolean
+    LossView:
+      type: object
+      required: [severity, reason]
+      properties:
+        severity:
+          type: string
+          enum: [warning, blocked]
+        objectId:
+          type: string
+          nullable: true
+        pointer:
+          type: string
+          nullable: true
+        reason:
+          type: string
+        fallback:
+          type: string
+          nullable: true
+    ImportPreview:
+      type: object
+      required: [baseRev, baseRootHash, changes, conflicts, losses]
+      properties:
+        baseRev:
+          type: integer
+          format: int64
+        baseRootHash:
+          type: string
+        changes:
+          type: array
+          items:
+            $ref: '#/components/schemas/PreviewChange'
+        conflicts:
+          type: array
+          items:
+            $ref: '#/components/schemas/PreviewConflict'
+        losses:
+          type: array
+          items:
+            $ref: '#/components/schemas/LossView'
+        warning:
+          type: string
+          nullable: true
+        planToken:
+          type: string
+          nullable: true
+          description: 预览计划令牌，apply 时作为 planToken 查询参数携带
+    PreviewChange:
+      type: object
+      required: [action, objectId, kind, identity]
+      properties:
+        action:
+          type: string
+          enum: [add, update, keep]
+        objectId:
+          type: string
+          format: uuid
+        kind:
+          type: string
+        identity:
+          type: string
+    PreviewConflict:
+      type: object
+      required: [reason, message]
+      properties:
+        objectId:
+          type: string
+          nullable: true
+        reason:
+          type: string
+        message:
+          type: string
+    SyncBindingRequest:
+      type: object
+      required: [projectId, lineId, ref]
+      properties:
+        projectId:
+          type: string
+          format: uuid
+        lineId:
+          type: string
+          format: uuid
+        ref:
+          type: string
+        subdir:
+          type: string
+    SyncBindingResponse:
+      type: object
+      required: [bindingId, projectId, lineId, ref, subdir, baseRev, baseRoot, generation, disabled]
+      properties:
+        projectId:
+          type: string
+          format: uuid
+        lineId:
+          type: string
+          format: uuid
+        ref:
+          type: string
+        subdir:
+          type: string
+        baseRev:
+          type: integer
+          format: int64
+        baseHead:
+          type: string
+          nullable: true
+        baseRoot:
+          type: string
+        generation:
+          type: integer
+          format: int64
+        bindingId:
+          type: string
+        disabled:
+          type: boolean
+    SyncPlanRequest:
+      type: object
+      required: [projectId, lineId]
+      properties:
+        bindingId:
+          type: string
+          format: uuid
+          description: 选中的绑定。仅有一个启用绑定时可省略
+        projectId:
+          type: string
+          format: uuid
+        lineId:
+          type: string
+          format: uuid
+    SyncPlanResponse:
+      type: object
+      required: [bindingId, planToken, baseRev, baseRoot, remoteRev, remoteRoot, generation, changes]
+      properties:
+        bindingId:
+          type: string
+          format: uuid
+          description: 本次计划锁定的绑定
+        planToken:
+          type: string
+        baseRev:
+          type: integer
+          format: int64
+        baseRoot:
+          type: string
+        remoteRev:
+          type: integer
+          format: int64
+        remoteRoot:
+          type: string
+        generation:
+          type: integer
+          format: int64
+        changes:
+          type: array
+          items:
+            $ref: '#/components/schemas/SyncPlanChange'
+    SyncPlanChange:
+      type: object
+      required: [objectId, kind, deleted, digest]
+      properties:
+        objectId:
+          type: string
+          format: uuid
+        kind:
+          type: string
+        parentId:
+          type: string
+          nullable: true
+        orderKey:
+          type: string
+          nullable: true
+        deleted:
+          type: boolean
+        digest:
+          type: string
+        payload:
+          type: object
+          additionalProperties: true
+          nullable: true
+    SyncApplyRequest:
+      type: object
+      required: [projectId, lineId, runId, baseRev, expectedRev, planToken, generation, changes]
+      properties:
+        bindingId:
+          type: string
+          format: uuid
+          description: 必须与计划绑定一致。仅有一个启用绑定时可省略
+        projectId:
+          type: string
+          format: uuid
+        lineId:
+          type: string
+          format: uuid
+        runId:
+          type: string
+          format: uuid
+        baseRev:
+          type: integer
+          format: int64
+          minimum: 0
+        expectedRev:
+          type: integer
+          format: int64
+          minimum: 0
+        planToken:
+          type: string
+        generation:
+          type: integer
+          format: int64
+          minimum: 0
+        localHead:
+          type: string
+        resultRoot:
+          type: string
+        changes:
+          type: array
+          items:
+            $ref: '#/components/schemas/ChangeItem'
+        conflicts:
+          type: array
+          items:
+            $ref: '#/components/schemas/SyncConflictItem'
+    SyncConflictItem:
+      type: object
+      required: [objectId, resolution]
+      properties:
+        objectId:
+          type: string
+          format: uuid
+        pointer:
+          type: string
+        baseDigest:
+          type: string
+        localDigest:
+          type: string
+        remoteDigest:
+          type: string
+        resolution:
+          type: string
+        resolver:
+          type: string
+    SyncAckRequest:
+      type: object
+      required: [projectId, lineId, runId, rev, rootHash]
+      properties:
+        bindingId:
+          type: string
+          format: uuid
+          description: 按 runId 反查绑定，核对项目、协作线和所传 ID
+        projectId:
+          type: string
+          format: uuid
+        lineId:
+          type: string
+          format: uuid
+        runId:
+          type: string
+          format: uuid
+        resultHead:
+          type: string
+        rev:
+          type: integer
+          format: int64
+          minimum: 0
+        rootHash:
+          type: string
+    SyncRunResponse:
+      type: object
+      required: [bindingId, runId, state, expectedRev]
+      properties:
+        bindingId:
+          type: string
+          format: uuid
+          description: 本次运行所属绑定
+        runId:
+          type: string
+          format: uuid
+        state:
+          type: string
+          enum: [PLANNED, DB_APPLIED, ACKED, ABANDONED]
+        expectedRev:
+          type: integer
+          format: int64
+        localHead:
+          type: string
+          nullable: true
+        resultRev:
+          type: integer
+          format: int64
+          nullable: true
+        resultRoot:
+          type: string
+          nullable: true
+        resultHead:
+          type: string
+          nullable: true
+        error:
+          type: string
+          nullable: true
+        message:
+          type: string
+          nullable: true
+    DocCreateSiteRequest:
+      type: object
+      required: [slug, audience]
+      properties:
+        slug:
+          type: string
+        audience:
+          type: string
+          description: P0 只接受 MEMBERS
+          example: MEMBERS
+    DocSiteResponse:
+      type: object
+      required: [siteId, projectId, slug, audience, lockVersion]
+      properties:
+        siteId:
+          type: string
+          format: uuid
+        projectId:
+          type: string
+          format: uuid
+        slug:
+          type: string
+        audience:
+          type: string
+        currentReleaseId:
+          type: string
+          format: uuid
+          nullable: true
+        lockVersion:
+          type: integer
+          format: int64
+    DocCreateReleaseRequest:
+      type: object
+      required: [projectId, lineId, rev, expectedSiteVersion]
+      properties:
+        projectId:
+          type: string
+          format: uuid
+        lineId:
+          type: string
+          format: uuid
+        rev:
+          type: integer
+          format: int64
+          minimum: 0
+        expectedSiteVersion:
+          type: integer
+          format: int64
+          minimum: 0
+        expectedRootHash:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+    DocRollbackRequest:
+      type: object
+      required: [releaseId, expectedSiteVersion]
+      properties:
+        releaseId:
+          type: string
+          format: uuid
+        expectedSiteVersion:
+          type: integer
+          format: int64
+          minimum: 0
+    DocReleaseResponse:
+      type: object
+      required: [releaseId, siteId, projectId, lineId, rev, audience, themeVersion, state, creator, publishSeq]
+      properties:
+        releaseId:
+          type: string
+          format: uuid
+        siteId:
+          type: string
+          format: uuid
+        projectId:
+          type: string
+          format: uuid
+        lineId:
+          type: string
+          format: uuid
+        rev:
+          type: integer
+          format: int64
+        audience:
+          type: string
+        themeVersion:
+          type: string
+        manifestHash:
+          type: string
+          nullable: true
+        state:
+          type: string
+          enum: [QUEUED, BUILDING, READY, FAILED]
+        error:
+          type: string
+          nullable: true
+        creator:
+          type: string
+          format: uuid
+        sourceRootHash:
+          type: string
+          nullable: true
+        publishSeq:
+          type: integer
+          format: int64
+        notDeployedReason:
+          type: string
+          nullable: true
+        buildAttempt:
+          type: integer
+          description: 当前构建尝试次数（租约回收/人工重试后可观测）
+    DocReleaseActionRequest:
+      type: object
+      required: [expectedSiteVersion]
+      properties:
+        expectedSiteVersion:
+          type: integer
+          format: int64
+          minimum: 0
+    OutboxEventView:
+      type: object
+      required: [eventId, projectId, lineId, rev, type, state, attempt, waitAttempt]
+      properties:
+        eventId: { type: string, format: uuid }
+        projectId: { type: string, format: uuid }
+        lineId: { type: string, format: uuid }
+        rev: { type: integer, format: int64 }
+        type: { type: string }
+        state:
+          type: string
+          enum: [PENDING, LEASED, DISPATCHED, OBSERVED, FAILED]
+        attempt: { type: integer }
+        waitAttempt: { type: integer }
+        nextTry: { type: string, format: date-time, nullable: true }
+        leaseUntil: { type: string, format: date-time, nullable: true }
+        handlerName: { type: string, nullable: true }
+        lastError: { type: string, nullable: true }
+    DocSiteDetailResponse:
+      type: object
+      required: [site, releases]
+      properties:
+        site:
+          $ref: '#/components/schemas/DocSiteResponse'
+        releases:
+          type: array
+          description: 该站点的全部发布，创建时间升序
+          items:
+            $ref: '#/components/schemas/DocReleaseResponse'
+    DocReleasePageResponse:
+      type: object
+      required: [items, total, page, size]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/DocReleaseResponse'
+        total:
+          type: integer
+          format: int64
+        page:
+          type: integer
+          minimum: 0
+        size:
+          type: integer
+          minimum: 1
+          description: 实际页大小（超过服务端上限时已收敛到上限）

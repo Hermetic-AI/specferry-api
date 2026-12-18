@@ -1,0 +1,10 @@
+plugins {
+    id 'java-library'
+}
+
+description = 'HTTP 适配：基于 OkHttp 的 ProtocolProvider'
+
+dependencies {
+    implementation project(':core:runner')
+    implementation libs.okhttp
+}

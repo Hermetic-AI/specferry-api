@@ -1,0 +1,15 @@
+# 契舟 SpecFerry · 版本目录。
+# Spring 全家桶及测试库的版本由 spring-boot-bom 统一管理，这里只钉 BOM 与 BOM 之外的构件。
+
+[versions]
+# docs/00 §3：按指定版本开发，开源构建以 3.5.16（3.5.x 最后一次 OSS 发布）为基线
+spring-boot = "3.5.16"
+# docs/00 ADR-005：Agent 网络层选用通过 JDK 17 兼容测试的 OkHttp 稳定版
+okhttp = "5.5.1"
+
+[libraries]
+spring-boot-bom = { module = "org.springframework.boot:spring-boot-dependencies", version.ref = "spring-boot" }
+okhttp = { module = "com.squareup.okhttp3:okhttp", version.ref = "okhttp" }
+
+[plugins]
+spring-boot = { id = "org.springframework.boot", version.ref = "spring-boot" }

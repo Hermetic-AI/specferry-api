@@ -5,7 +5,7 @@ import { usePlatform } from '@/stores/platform'
 import { onlineActions, writing } from '@/composables/onlineActions'
 import { uuidV4, nextOrderKey } from '@/utils/onlineEdit'
 import type { ChangeItem } from '@/api/types'
-import {modelChanges,dependencies} from './references'
+import { modelChanges, dependencies } from './references'
 import FieldEditor from './FieldEditor.vue'
 import SourceScan from './SourceScan.vue'
 import { inferSchema } from './schema'
@@ -48,23 +48,57 @@ const references = computed(() =>
     JSON.stringify(x.schema)?.includes(JSON.stringify('#/components/schemas/' + props.model?.name)),
   ),
 )
-const affected=computed(()=>ds.onlineObjects.value.filter(o=>props.model&&o.id!==props.model.id&&['schema','operation'].includes(o.kind)&&dependencies(o.raw[o.kind==='schema'?'schema':'contract']).has(props.model.name)))
-async function changeName(remove=false){
- const model=props.model
- if(!model)return
- const actions=onlineActions()
- try{
- const next=remove?undefined:window.prompt('模型新名称',model.name)?.trim()
- if(!remove&&!next)return
- const changes=modelChanges(ds.onlineObjects.value,model,next)
- const text=remove?'删除模型 '+model.name+'？':'将 '+model.name+' 改为 '+next+'，同步更新 '+affected.value.length+' 个引用对象。\n'+affected.value.map(o=>o.name).join('\n')
- if(window.confirm(text)&&await actions.submit(changes,remove?'已删除模型':'已更新模型与引用'))mode.value=''
- }catch(e){window.alert(String(e))}
+const affected = computed(() =>
+  ds.onlineObjects.value.filter(
+    (o) =>
+      props.model &&
+      o.id !== props.model.id &&
+      ['schema', 'operation'].includes(o.kind) &&
+      dependencies(o.raw[o.kind === 'schema' ? 'schema' : 'contract']).has(props.model.name),
+  ),
+)
+const rename = ref<string | null>(null)
+watch([ds.onlineContextKey, () => props.model?.id], () => {
+  rename.value = null
+})
+function startRename() {
+  mode.value = ''
+  rename.value = props.model?.name ?? null
+}
+async function changeName(remove = false) {
+  const model = props.model
+  if (!model) return
+  const actions = onlineActions()
+  try {
+    const next = remove ? undefined : rename.value?.trim()
+    if (!remove && !next) return
+    const changes = modelChanges(ds.onlineObjects.value, model, next)
+    const text = remove
+      ? '删除模型 ' + model.name + '？'
+      : '将 ' +
+        model.name +
+        ' 改为 ' +
+        next +
+        '，同步更新 ' +
+        affected.value.length +
+        ' 个引用对象。\n' +
+        affected.value.map((o) => o.name).join('\n')
+    if (
+      window.confirm(text) &&
+      (await actions.submit(changes, remove ? '已删除模型' : '已更新模型与引用'))
+    ) {
+      mode.value = ''
+      rename.value = null
+    }
+  } catch (e) {
+    window.alert(String(e))
+  }
 }
 let actions = onlineActions()
 watch([ds.onlineContextKey, () => props.model?.id], () => (mode.value = ''))
 function start(m: string) {
   actions = onlineActions()
+  rename.value = null
   mode.value = m
   error.value = ''
   index.value = -1
@@ -151,12 +185,35 @@ async function save() {
       >
         {{ m }}
       </button>
-      <button v-if="model" class="btn" :disabled="writing" @click="changeName()">重命名</button>
-      <button v-if="model" class="btn" :disabled="writing||!!affected.length" :title="affected.length?'请先解除引用':''" @click="changeName(true)">删除模型</button>
+      <button v-if="model" class="btn" :disabled="writing" @click="startRename">重命名</button>
+      <button
+        v-if="model"
+        class="btn"
+        :disabled="writing || !!affected.length"
+        :title="affected.length ? '请先解除引用' : ''"
+        @click="changeName(true)"
+      >
+        删除模型
+      </button>
       <RouterLink to="/formats?target=online">导入 OpenAPI</RouterLink>
       <RouterLink to="/test?canvas=1">接口流程画布</RouterLink>
     </div>
     <p v-else>当前项目仅可查看模型</p>
+    <form v-if="rename !== null && model" @submit.prevent="changeName()">
+      <div class="row">
+        <input
+          v-model="rename"
+          aria-label="模型新名称"
+          class="field"
+          style="max-width: 260px"
+        /><button
+          class="btn primary"
+          :disabled="writing || !rename.trim() || rename === model.name"
+        >
+          确认改名</button
+        ><button type="button" class="btn" @click="rename = null">取消</button>
+      </div>
+    </form>
     <SourceScan v-if="platform.can('contract.write')" :key="ds.onlineContextKey.value" />
     <form v-if="mode" @submit.prevent="save">
       <strong>{{ mode }}</strong>
@@ -198,7 +255,9 @@ async function save() {
         ><button type="button" class="btn" @click="mode = ''">取消</button>
       </div>
     </form>
-    <p v-if="affected.length">删除前需解除以下引用 · {{affected.map(o=>o.name).join('、')}}</p>
+    <p v-if="affected.length">
+      删除前需解除以下引用 · {{ affected.map((o) => o.name).join('、') }}
+    </p>
     <details v-if="model">
       <summary>JSON Schema · 请求与响应引用 {{ references.length }} 处</summary>
       <p v-for="r in references" :key="r.label">{{ r.label }}</p>

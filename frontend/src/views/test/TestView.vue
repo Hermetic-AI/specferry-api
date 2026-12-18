@@ -729,6 +729,7 @@ function runBlockReason(): string | null {
 
 const confirmNotes = computed<string[]>(() => {
   const notes: string[] = []
+  if(planSteps.value.some(s=>s.bindings?.length))notes.push('本场景使用上游响应传参或条件判断，实际发送数量及参数按运行结果确定。')
   const missing = planSteps.value.filter((s) => s.idx < 0).length
   if (missing) notes.push(`${missing} 个步骤关联的接口已删除，将跳过并标记`)
   if (dataRows.value.length)
@@ -1072,7 +1073,7 @@ async function runPlan(opts: RunPlanOptions = {}): Promise<void> {
       })
     }
     const x = apis.items[step.idx]
-    if(!x||x.id!==step.apiId||x.m!==step.method)return makeBaseRow(unit,step,attempt,{notSent:true,preFailed:true,error:'接口已变化，请重新运行'})
+    if(!x||(x.id??'')!==step.apiId||x.m!==step.method)return makeBaseRow(unit,step,attempt,{notSent:true,preFailed:true,error:'接口已变化，请重新运行'})
     const outputs=results.get(unit)??new Map<string,unknown>()
     results.set(unit,outputs)
     let flowInputs:Input[]
@@ -1148,7 +1149,7 @@ async function runPlan(opts: RunPlanOptions = {}): Promise<void> {
       mode: snapMode,
       executor: resolveExecutor(snapMode, kind),
       kind,
-      maskedUrl: mask(apis.maskRequestUrl(sent || x?.url || '',step.idx,unit.sharedRun,envIdx)),
+      maskedUrl: flowInputs.some(b=>b.target==='query'||b.target==='path')?'[已隐藏流程参数]':mask(apis.maskRequestUrl(sent || x?.url || '',step.idx,unit.sharedRun,envIdx)),
       apiVersion: apiVersionOf(x),
       iteration: unit.iteration,
       dataRowId: unit.dataRowId,

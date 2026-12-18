@@ -10,10 +10,10 @@ import { usePlatform } from '@/stores/platform'
 import { getApiBase } from '@/api/http'
 import { useUi } from '@/stores/ui'
 
-import {normalizeBindings,type Binding} from '@/utils/flow'
+import { normalizeBindings, type Binding } from '@/utils/flow'
 export interface ScenarioStep {
-  bindings?:Binding[]
-  position?: {x:number,y:number}
+  bindings?: Binding[]
+  position?: { x: number; y: number }
   id: string
   /** 关联接口的稳定 ID */
   apiId: string
@@ -53,8 +53,11 @@ function normalizeStep(raw: unknown): ScenarioStep | null {
   return {
     id: typeof o.id === 'string' && o.id ? o.id : newId('step'),
     apiId: o.apiId,
-    bindings:normalizeBindings(o.bindings),
-    position: o.position && Number.isFinite(o.position.x) && Number.isFinite(o.position.y)?o.position:undefined,
+    bindings: normalizeBindings(o.bindings),
+    position:
+      o.position && Number.isFinite(o.position.x) && Number.isFinite(o.position.y)
+        ? o.position
+        : undefined,
     script: typeof o.script === 'string' ? o.script : '',
     enabled: o.enabled !== false,
   }
@@ -97,8 +100,18 @@ function buildSeedScenarios(): Scenario[] {
   const fallbackId = items[0]?.id ?? ''
   const steps: ScenarioStep[] = [
     { id: newId('step'), apiId: createId || fallbackId, script: '创建订单', enabled: true },
-    { id: newId('step'), apiId: detailId || fallbackId, script: '查询订单（第一次）', enabled: true },
-    { id: newId('step'), apiId: detailId || fallbackId, script: '查询订单（第二次）', enabled: true },
+    {
+      id: newId('step'),
+      apiId: detailId || fallbackId,
+      script: '查询订单（第一次）',
+      enabled: true,
+    },
+    {
+      id: newId('step'),
+      apiId: detailId || fallbackId,
+      script: '查询订单（第二次）',
+      enabled: true,
+    },
     { id: newId('step'), apiId: deleteId || fallbackId, script: '删除订单', enabled: true },
   ]
   return [
@@ -232,10 +245,13 @@ function createScenarios(scope = '') {
         id: newId('step'),
       })),
     }
-    const ids = new Map(src.steps.map((st,i)=>[st.id,clone.steps[i]!.id]))
-    clone.steps.forEach(st=>{
-      st.position=st.position?{...st.position}:undefined
-      st.bindings=normalizeBindings(st.bindings).map(b=>({...b,source:ids.get(b.source)??''}))
+    const ids = new Map(src.steps.map((st, i) => [st.id, clone.steps[i]!.id]))
+    clone.steps.forEach((st) => {
+      st.position = st.position ? { ...st.position } : undefined
+      st.bindings = normalizeBindings(st.bindings).map((b) => ({
+        ...b,
+        source: ids.get(b.source) ?? '',
+      }))
     })
     const idx = scenarios.value.findIndex((s) => s.id === id)
     scenarios.value.splice(idx + 1, 0, clone)
@@ -262,13 +278,20 @@ function createScenarios(scope = '') {
     const i = scenarios.value.findIndex((s) => s.id === id)
     if (i < 0) return
     const [removed] = scenarios.value.splice(i, 1)
-    if (activeId.value === id) activeId.value = scenarios.value[Math.min(i, scenarios.value.length - 1)]?.id ?? ''
+    if (activeId.value === id)
+      activeId.value = scenarios.value[Math.min(i, scenarios.value.length - 1)]?.id ?? ''
     ui.toast('已删除场景「' + (removed?.name ?? '') + '」')
   }
 
   /** 场景排序（拖动排序；不改变接口树顺序） */
   function reorderScenarios(from: number, to: number): void {
-    if (from === to || from < 0 || to < 0 || from >= scenarios.value.length || to >= scenarios.value.length)
+    if (
+      from === to ||
+      from < 0 ||
+      to < 0 ||
+      from >= scenarios.value.length ||
+      to >= scenarios.value.length
+    )
       return
     const [moved] = scenarios.value.splice(from, 1)
     if (moved) scenarios.value.splice(to, 0, moved)
@@ -278,7 +301,8 @@ function createScenarios(scope = '') {
   function reorderSteps(scenarioId: string, from: number, to: number): void {
     const sc = byId(scenarioId)
     if (!sc) return
-    if (from === to || from < 0 || to < 0 || from >= sc.steps.length || to >= sc.steps.length) return
+    if (from === to || from < 0 || to < 0 || from >= sc.steps.length || to >= sc.steps.length)
+      return
     const [moved] = sc.steps.splice(from, 1)
     if (moved) sc.steps.splice(to, 0, moved)
   }

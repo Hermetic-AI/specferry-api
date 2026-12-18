@@ -6,7 +6,8 @@ const file = path.join(dir, 'brand.json')
 let brand = null
 if (fs.existsSync(dir)) {
   const { name, appId } = JSON.parse(fs.readFileSync(file, 'utf8'))
-  if (!/^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,39}$/u.test(name ?? '') ||
+  if (typeof name !== 'string' || typeof appId !== 'string' ||
+      !/^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,39}$/u.test(name ?? '') ||
       !/^[a-z][a-z0-9-]*(\.[a-z][a-z0-9-]*)+$/i.test(appId ?? '')) {
     throw new Error('Invalid branding.local/brand.json name or appId')
   }

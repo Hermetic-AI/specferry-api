@@ -5,7 +5,11 @@ import {modelChanges} from './references'
 import type {OnlineObjectVM} from '@/stores/dataSource'
 const sample=scan([{name:'x.py',text:'class User(BaseModel):\n    name: str\n    age: int\n@app.get("/users",response_model=User)\ndef read():\n    pass'}])
 function model(name:string,properties:unknown){
- return {id:name,kind:'schema',name,digest:'abc',raw:{id:name,name,schema:{type:'object',properties}}} as OnlineObjectVM
+ return {
+   id: name, kind: 'schema', name, digest: 'abc',
+   summary: '', method: '', path: '', folder: '', schemaType: 'object', tags: [], rev: 1,
+   raw: {id: name, name, schema: {type: 'object', properties}},
+ } satisfies OnlineObjectVM
 }
 it('selects required models and blocks unresolved dependencies',()=>{
  const rows=sourcePlan(sample,[],true)

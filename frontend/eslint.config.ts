@@ -49,7 +49,7 @@ export default defineConfigWithVueTs(
   // Electron 主进程 / 预加载脚本：独立 CommonJS 规则，合理 require 不按源码 TS 规则误报
   {
     name: 'electron/cjs',
-    files: ['electron/**/*.cjs'],
+    files: ['electron/**/*.cjs', 'electron-builder.cjs'],
     languageOptions: {
       sourceType: 'commonjs',
       globals: {

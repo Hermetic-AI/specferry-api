@@ -272,7 +272,7 @@ async function save() {
           </div>
         </details>
       </template>
-      <template v-if="!editable && canEdit" #description>
+      <template v-else-if="!editable && canEdit" #description>
         <div v-if="doc.description" class="docProse" v-html="renderDescription(doc.description)" />
         <button type="button" class="plain editDescription" @click="editNote()">
           <AppIcon name="pencil" :size="13" />{{

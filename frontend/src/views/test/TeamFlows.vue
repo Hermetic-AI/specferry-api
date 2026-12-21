@@ -7,6 +7,7 @@ import { nextOrderKey, uuidV4 } from '@/utils/onlineEdit'
 import { onlineActions, writing } from '@/composables/onlineActions'
 import { issue, normalizeBindings } from '@/utils/flow'
 
+const props = defineProps<{ invalid?: boolean }>()
 const ds = useDataSource(),
   platform = usePlatform(),
   store = useActiveScenarios()
@@ -15,7 +16,7 @@ const shared = computed(() =>
 )
 const selected = ref(''),
   draft = computed(() => shared.value.find((o) => o.id === selected.value))
-const problem = computed(() => issue(store.active?.steps ?? []))
+const problem = computed(() => props.invalid || issue(store.active?.steps ?? []))
 function load() {
   const sc = normalizeScenario(draft.value?.raw)
   if (!sc || !sc.steps.length) return
@@ -26,6 +27,7 @@ function load() {
     allowWrite: false,
     concurrency: 1,
   })
+  local.direction = sc.direction
   local.steps = sc.steps
   store.pickScenario(local.id)
 }
@@ -61,10 +63,12 @@ async function share() {
     name,
     intervalMs: sc.intervalMs,
     stopOnError: sc.stopOnError,
+    direction: sc.direction,
     steps: sc.steps.map((s) => ({
       id: s.id,
       apiId: s.apiId,
       position: s.position,
+      script: s.script,
       enabled: s.enabled !== false,
       bindings: normalizeBindings(s.bindings),
     })),
@@ -101,7 +105,7 @@ async function share() {
         确认共享
       </button>
       <button type="button" class="btn" @click="editing = false">取消</button>
-      <small>共享步骤、布局、条件和映射。请勿在条件值中填写敏感信息。</small>
+      <small>共享步骤名称、布局、条件和映射。请勿在名称、条件值或模板中填写敏感信息。</small>
     </form>
   </div>
 </template>

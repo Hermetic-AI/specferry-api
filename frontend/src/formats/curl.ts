@@ -213,41 +213,17 @@ function splitHeader(raw: string): [string, string] | null {
 
 /** 从 URL 里拆出路径与 Query（启用的 query 变成参数行） */
 function splitUrl(url: string): { path: string; query: ParamRow[]; pathVars: ParamRow[] } {
-  const [rawPath, rawQuery = ''] = url.split('?')
-  const path = rawPath ?? url
-  const query: ParamRow[] = (rawQuery ? rawQuery.split('&') : [])
-    .filter(Boolean)
-    .map((pair) => {
-      const eq = pair.indexOf('=')
-      const k = eq < 0 ? pair : pair.slice(0, eq)
-      const v = eq < 0 ? '' : pair.slice(eq + 1)
-      return [decodeURIComponent(k), decodeURIComponent(v.replaceAll('+', ' ')), 'Query', ''] as ParamRow
-    })
+  const main = url.split('#', 1)[0]!
+  const at = main.indexOf('?')
+  const path = at < 0 ? main : main.slice(0, at)
+  const query: ParamRow[] = Array.from(new URLSearchParams(at < 0 ? '' : main.slice(at + 1)),
+    ([key, value]) => [key, value, 'Query', ''] as ParamRow)
   // OpenAPI / Postman 风格的 {var} 段识别为 Path 参数
-  const pathVars: ParamRow[] = [...path.matchAll(/\{(\w+)\}/g)]
+  const pathVars: ParamRow[] = [...path.replace(/^\{\{[^{}]+\}\}/, '').matchAll(/\{(\w+)\}/g)]
     .map((m) => m[1]!)
     .filter((k, i, arr) => arr.indexOf(k) === i)
     .map((k) => [k, '{{' + k + '}}', 'Path', ''] as ParamRow)
   return { path, query, pathVars }
-}
-
-/** 从 URL 编码的 body 字符串（k=v&k2=v2）解析出 ParamRow 列表 */
-function parseUrlEncodedBody(body: string): ParamRow[] {
-  if (!body || !body.includes('=')) return []
-  return body
-    .split('&')
-    .filter((p) => p && !p.startsWith('='))
-    .map((pair) => {
-      const eq = pair.indexOf('=')
-      const k = eq < 0 ? pair : pair.slice(0, eq)
-      const v = eq < 0 ? '' : pair.slice(eq + 1)
-      return [
-        decodeURIComponent(k),
-        decodeURIComponent(v.replaceAll('+', ' ')),
-        'Query',
-        '',
-      ] as ParamRow
-    })
 }
 
 /** 判断 body 是否为 URL 编码（不含 JSON 特征、含多个 =&） */
@@ -321,12 +297,12 @@ function parseSingleCurl(text: string, warnings: string[]): ApiItem[] {
   const head = tokens[0]!.toLowerCase()
   if (head !== 'curl') warnings.push(`命令以「${tokens[0]}」开头（期望 curl），仍尝试解析`)
 
+  let asQuery = false
   let method: string | undefined
   let url: string | undefined
   const headers: ParamRow[] = []
   const dataParts: string[] = []
   const formParts: [string, string][] = []
-  const urlEncodedDataParts: string[] = []
   const ignored: string[] = []
 
   /** 取值型短/长选项（需要吃掉下一个 token） */
@@ -380,7 +356,8 @@ function parseSingleCurl(text: string, warnings: string[]): ApiItem[] {
         dataParts.push(v)
       } else if (t === '--data-urlencode') {
         // --data-urlencode k=v → 追加到 URL 编码 body 列表
-        urlEncodedDataParts.push(v)
+        const eq = v.indexOf('=')
+        dataParts.push(eq < 0 ? encodeURIComponent(v) : v.slice(0, eq + 1) + encodeURIComponent(v.slice(eq + 1)))
       } else if (t === '-F' || t === '--form') {
         // -F k=v 或 -F k=@file → multipart（URL 编码近似处理）
         const eq = v.indexOf('=')
@@ -396,9 +373,10 @@ function parseSingleCurl(text: string, warnings: string[]): ApiItem[] {
         headers.push(['Cookie', v, 'Header', ''])
       } else if (t === '-u' || t === '--user') {
         // -u user:pass → Basic Auth（写进 auth + 移除头）
-        const [user, pass = ''] = v.split(':')
+        const [user, ...parts] = v.split(':')
         if (user) {
-          const basicB64 = btoa(`${user}:${pass}`)
+          const bytes = new TextEncoder().encode(user + ':' + parts.join(':'))
+          const basicB64 = btoa(Array.from(bytes, b => String.fromCharCode(b)).join(''))
           headers.push(['Authorization', `Basic ${basicB64}`, 'Header', ''])
         }
       } else {
@@ -414,7 +392,7 @@ function parseSingleCurl(text: string, warnings: string[]): ApiItem[] {
 
     if (t.startsWith('-')) {
       // 其余开关型选项（-L/-s/--get/--compressed/--insecure 等）不影响接口定义；--get 语义近似为 GET
-      if (t === '-G' || t === '--get') method = 'GET'
+      if (t === '-G' || t === '--get') asQuery = true
       else if (t === '-I' || t === '--head') method = 'HEAD'
       else if (t === '-X' && i + 1 < tokens.length) {
         // -X 后带方法（有些工具会写成 -XGET，不分空格）
@@ -436,22 +414,13 @@ function parseSingleCurl(text: string, warnings: string[]): ApiItem[] {
     return []
   }
 
-  // 组合 body：普通 -d 片段以 & 拼接；--data-urlencode 片段并入 query
-  const body = dataParts.join('&')
-  if (dataParts.length > 1)
-    warnings.push(`命令含 ${dataParts.length} 段 --data，已按 curl 规则以 & 拼接`)
-
-  // URL 编码的 data-urlencode 片段 → 追加到 URL
-  const urlSuffix = urlEncodedDataParts.length
-    ? (url.includes('?') ? '&' : '?') + urlEncodedDataParts.join('&')
-    : ''
-  if (urlSuffix) {
-    url += urlSuffix
-    if (!body) warnings.push(`发现 ${urlEncodedDataParts.length} 段 --data-urlencode，已并入 URL Query`)
+  let body = dataParts.join('&')
+  if (asQuery && body) {
+    url = url.split('#', 1)[0]!
+    url += (url.includes('?') ? '&' : '?') + body
+    body = ''
   }
-
-  // curl 语义：未显式给方法但携带请求体 → POST
-  if (!method && body) method = 'POST'
+  if (!method && (body || formParts.length)) method = 'POST'
   method = method || 'GET'
   if (!methods.includes(method as HttpMethod)) {
     warnings.push(`方法 ${method} 不是 SpecFerry 支持的方法，已按 GET 处理`)
@@ -459,8 +428,8 @@ function parseSingleCurl(text: string, warnings: string[]): ApiItem[] {
   }
 
   const { path, query, pathVars } = splitUrl(url)
-  const isAbsolute = /^https?:\/\//i.test(url)
-  const finalUrl = isAbsolute ? url : '{{baseUrl}}' + (path.startsWith('/') ? path : '/' + path)
+  const isAbsolute = /^(?:https?:\/\/|\{\{[^{}]+\}\})/i.test(url)
+  const finalUrl = isAbsolute ? path : '{{baseUrl}}' + (path.startsWith('/') ? path : '/' + path)
   if (!isAbsolute) warnings.push('相对地址已加 {{baseUrl}} 前缀，请到环境变量中配置该前缀的实际值')
 
   // 从 headers 里识别 Cookie → params（Cookie 类型）
@@ -468,34 +437,25 @@ function parseSingleCurl(text: string, warnings: string[]): ApiItem[] {
   // 从 headers 里识别 Authorization → auth / token
   const { auth, token, cleanHeaders: finalHeaders } = extractAuth(cleanHeaders)
 
-  // URL 编码的 body → 解析为 Query 参数（不保留在 body 里）
-  let finalParams: ParamRow[] = [...pathVars, ...query, ...cookies]
-  let finalBody = body
-
-  if (looksUrlEncoded(body)) {
-    const urlParams = parseUrlEncodedBody(body)
-    if (urlParams.length) {
-      finalParams = [...finalParams, ...urlParams]
-      finalBody = ''
-      warnings.push('请求体为 URL 编码形式，已拆分为 Query 参数（保留原文在请求体）')
-    }
-  }
-
-  // multipart form data -F：写进 params（FormData 类型）+ 提示
-  for (const [k, v] of formParts) {
-    const clean = v.startsWith('@') ? '' : v
-    finalParams.push([k, clean, 'Query', ''])
-  }
-  if (formParts.length) warnings.push(`发现 ${formParts.length} 段 -F multipart，已拆分为参数行`)
-
-  // JSON body 美化（能 parse 就 format）
-  if (finalBody) {
+  let authConfig
+  if (auth === 'Basic Auth') {
     try {
-      finalBody = JSON.stringify(JSON.parse(finalBody), null, 2)
+      const decoded = new TextDecoder().decode(Uint8Array.from(atob(token), c => c.charCodeAt(0)))
+      const separator = decoded.indexOf(':')
+      if (separator < 0) throw Error()
+      authConfig = { username: decoded.slice(0, separator), password: decoded.slice(separator + 1) }
     } catch {
-      /* 非 JSON 请求体保留原文 */
+      warnings.push('Basic 认证格式无效，请在认证面板重新填写')
     }
   }
+
+  // 表单正文不能转成 URL 参数，尤其是凭据。文件内容需要用户重新选择。
+  const form = looksUrlEncoded(body) && !finalHeaders.some(
+    ([k, v]) => k.toLowerCase() === 'content-type' && !v.includes('x-www-form-urlencoded'),
+  )
+  if (formParts.some(([, v]) => v.startsWith('@'))) warnings.push('请重新选择上传文件')
+  const fields = form ? Array.from(new URLSearchParams(body)) : formParts
+  const json = /^[[{]/.test(body.trim())
 
   return [
     {
@@ -503,11 +463,15 @@ function parseSingleCurl(text: string, warnings: string[]): ApiItem[] {
       m: method as HttpMethod,
       name: `${method} ${path}`.slice(0, 60),
       url: finalUrl,
-      params: finalParams,
+      params: [...pathVars, ...query, ...cookies],
       headers: finalHeaders,
-      body: finalBody,
-      auth,
-      token,
+      body: form ? '' : body,
+      bodyType: form ? 'form-urlencoded' : formParts.length ? 'multipart' : json ? 'json' : body ? 'text' : 'none',
+      bodyFields: fields.map(([key, value]) => !form && value.startsWith('@')
+        ? [key, '', 'file', ''] : [key, value, 'text', '']),
+      auth: auth || '无需认证',
+      authConfig,
+      token: authConfig ? '' : token,
       pre: '',
       post: '',
       assert: '',

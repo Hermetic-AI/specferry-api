@@ -16,11 +16,14 @@ import type {
   DocSite,
   DocSiteDetail,
   ExportOpenApiFile,
+  ExportPreview,
+  ExportSelection,
   ImportOpenApiResponse,
   ImportPreview,
   LineView,
   LoginRequest,
   MeResponse,
+  ProfileUpdate,
   MetaResponse,
   ProjectCreateRequest,
   ProjectCreatedResponse,
@@ -52,6 +55,9 @@ export const platformApi = {
       timeoutMs: 8000,
       suppressUnauthorized: true,
     }),
+
+  updateProfile: (body: ProfileUpdate) =>
+    http.put<MeResponse>('/v1/auth/profile', body, { suppressForbidden: true }),
 
   logout: () =>
     http.post<{ ok: boolean }>('/v1/auth/logout', undefined, {
@@ -148,17 +154,26 @@ export const platformApi = {
       },
     ),
 
-  /** 下载当前版本 OpenAPI（json/yaml），保留 Content-Disposition 与损失条目数响应头。 */
+  previewExport: (projectId: string, lineId: string, selection?: ExportSelection) => {
+    const path = `/v1/projects/${encodeURIComponent(projectId)}/lines/${encodeURIComponent(lineId)}/export/openapi/preview`
+    return selection
+      ? http.post<ExportPreview>(path, selection, { timeoutMs: 30000 })
+      : http.get<ExportPreview>(path, { timeoutMs: 30000 })
+  },
+
+  /** 按已检查过的版本和对象 ID 下载 OpenAPI。 */
   exportOpenApi: async (
     projectId: string,
     lineId: string,
     format: 'json' | 'yaml',
+    selection: ExportSelection,
     signal?: AbortSignal,
   ): Promise<ExportOpenApiFile> => {
     const response = await request<Response>(
       `/v1/projects/${encodeURIComponent(projectId)}/lines/${encodeURIComponent(lineId)}/export/openapi?format=${format}`,
       {
-        method: 'GET',
+        method: 'POST',
+        json: selection,
         headers: { Accept: '*/*' },
         responseType: 'response',
         signal,

@@ -1,6 +1,7 @@
 package io.specferry.apps.server.api;
 
 import io.specferry.apps.server.api.dto.DocShareSnapshot;
+import io.specferry.apps.server.api.dto.DocShareRequest;
 import io.specferry.apps.server.security.RequestSizeLimitFilter;
 import io.specferry.apps.server.service.DocShareService;
 import io.swagger.v3.oas.annotations.media.Content;
@@ -15,6 +16,7 @@ import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.io.IOException;
@@ -35,12 +37,13 @@ public class DocShareController {
     }
 
     @GetMapping(PROJECT_SHARES)
-    public List<DocShareService.ShareSummary> list(@PathVariable String projectId, Authentication authentication) {
-        return shares.list(projectId, authentication.getName());
+    public List<DocShareService.ShareSummary> list(@PathVariable String projectId, Authentication authentication,
+            @RequestParam(defaultValue = "false") boolean all) {
+        return shares.list(projectId, authentication.getName(), all);
     }
 
     @PostMapping(path = PROJECT_SHARES, consumes = MediaType.APPLICATION_JSON_VALUE)
-    @RequestBody(required = true, content = @Content(schema = @Schema(implementation = DocShareSnapshot.class)))
+    @RequestBody(required = true, content = @Content(schema = @Schema(implementation = DocShareRequest.class)))
     public ResponseEntity<?> create(@PathVariable String projectId, Authentication authentication,
             InputStream input) throws IOException {
         // 包括无 Content-Length 的分块请求，反序列化之前就限制读取量。
@@ -63,8 +66,8 @@ public class DocShareController {
 
     @DeleteMapping(PROJECT_SHARES + "/{id}")
     public ResponseEntity<Void> revoke(@PathVariable String projectId, @PathVariable String id,
-            Authentication authentication) {
-        shares.revoke(projectId, authentication.getName(), id);
+            Authentication authentication, @RequestParam(defaultValue = "false") boolean all) {
+        shares.revoke(projectId, authentication.getName(), id, all);
         return ResponseEntity.noContent().build();
     }
 }

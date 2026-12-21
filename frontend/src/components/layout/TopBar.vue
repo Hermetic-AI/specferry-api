@@ -31,12 +31,12 @@ const hasSide = computed(() => sideSection(page.value) !== 'none')
 
 const accountTitle = computed(() =>
   platform.isOnline
-    ? `${platform.user?.displayName ?? ''} · ${platform.user?.username ?? ''}`
+    ? `${platform.accountName} · ${platform.user?.username ?? ''}`
     : `林舟 · ${session.actingRole} · 切换演示角色`,
 )
 /** 在线模式显示服务端账号，本地模式保留演示角色名 */
 const accountLabel = computed(() =>
-  platform.isOnline ? (platform.user?.displayName ?? '账号') : session.actingRole,
+  platform.isOnline ? platform.accountName : session.actingRole,
 )
 const connectionTitle = computed(() => {
   const version = platform.meta
@@ -162,7 +162,7 @@ function openExecPop(anchor: EventTarget | null | undefined): void {
         :aria-label="accountTitle"
         @click="run('profile', $event.currentTarget)"
       >
-        <AppAvatar /><span class="roleName">{{ accountLabel }}</span>
+        <AppAvatar :variant="platform.user?.avatar" :name="accountLabel" /><span class="roleName">{{ accountLabel }}</span>
         <AppIcon name="chevron-down" :size="13" />
       </button>
     </template>
@@ -199,9 +199,8 @@ function openExecPop(anchor: EventTarget | null | undefined): void {
           {{ d.key === 'api' ? '接口调试' : d.name }}
         </button>
         <button v-if="session.canOpen('docs')" :class="{here:page==='docs'}" @click="run('go:docs')">文档管理</button>
+        <button v-if="platform.isOnline" :class="{here:page==='settings'}" @click="run('go:settings')">项目管理</button>
       </nav>
-
-      <button v-if="platform.isOnline" class="plain projectHome" aria-label="项目管理" :class="{here:page==='settings'}" @click="run('go:settings')"><AppIcon name="settings" :size="16"/><span>项目管理</span></button>
       <span class="grow"></span>
       <!-- 模式由运行形态决定（浏览器=网页端，桌面壳=桌面端），运行界面不提供切换 -->
       <button
@@ -225,7 +224,7 @@ function openExecPop(anchor: EventTarget | null | undefined): void {
         :aria-label="accountTitle"
         @click="run('profile', $event.currentTarget)"
       >
-        <AppAvatar /><span class="roleName">{{ accountLabel }}</span>
+        <AppAvatar :variant="platform.user?.avatar" :name="accountLabel" /><span class="roleName">{{ accountLabel }}</span>
         <AppIcon name="chevron-down" :size="13" />
       </button>
     </template>
@@ -233,6 +232,12 @@ function openExecPop(anchor: EventTarget | null | undefined): void {
 </template>
 
 <style scoped>
+.account .roleName {
+  max-width: 8em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .connection {
   color: var(--muted);
   white-space: nowrap;
@@ -266,21 +271,43 @@ function openExecPop(anchor: EventTarget | null | undefined): void {
     display: none;
   }
 }
+#top:has(.webnav) > :is(.wordmark, .projectHome, .account, .connection, .icon) {
+  flex-shrink: 0;
+}
+@media (max-width: 1340px) {
+  #top:has(.webnav) .connection { display:none; }
+}
 @media(max-width:1200px){
   #top .projectHome span,#top .connection{display:none}
   #top .webnav{gap:12px}
 }
-@media(max-width:940px){
-  #top .projectHome[aria-label="项目管理"]{display:none}
-  #top .webnav{gap:9px}
-  #top .webnav button{white-space:nowrap;font-size:12px}
+@media (max-width: 1100px) {
+  #top:has(.webnav) .account .roleName, #top:has(.webnav) .account > .ic { display:none; }
+}
+@media (min-width: 761px) and (max-width: 1024px) {
+  #top:has(.webnav) .wordmark span, #top:has(.webnav) > .line { display:none; }
+  #top:has(.webnav) :deep(.projectTrigger) { max-width: clamp(82px, calc(100vw - 682px), 172px); }
+  #top:has(.webnav) :deep(.environmentPicker .switch > svg:first-child) { display:none; }
+  #top:has(.webnav) .projectHome { padding-inline:4px; }
+}
+#top .webnav { flex-shrink:0; }
+@media (max-width: 1024px) {
+  #top .webnav { overflow-x:auto; scrollbar-width:none; min-width:0; gap:9px; }
+  #top .webnav button { flex:none; white-space:nowrap; font-size:12px; }
+}
+@media (min-width: 761px) and (max-width: 860px) {
+  :global(.web #top:has(.webnav)) { padding-inline: 8px; column-gap: 4px; }
 }
 @media(max-width:760px){
   :global(.web #top:has(.webnav)){padding-inline:7px;column-gap:3px}
   #top .projectHome{padding-inline:4px}
   #top .account .roleName,#top .account > .ic,#top .line{display:none!important}
-  #top .webnav{min-width:100%}
+  #top .webnav{min-width:100%;gap:4px;flex-shrink:1}
   #top .webnav button{padding-inline:4px}
+}
+@media (max-width: 380px) {
+  #top .webnav {gap: 2px;}
+  #top .webnav button {padding-inline:0;}
 }
 #top .projectHome[aria-label="空间与项目"] { gap:7px; height:34px; padding:0 10px; font-weight:600; border-radius:8px; }
 #top .projectHome[aria-label="空间与项目"]:not(.here):not(:hover) { color:var(--text); }

@@ -1,6 +1,8 @@
 package io.specferry.apps.server.auth;
 
 import io.specferry.apps.server.web.TraceIdFilter;
+import io.specferry.apps.server.service.LineArchivedException;
+import io.specferry.apps.server.service.ProjectArchivedException;
 import io.specferry.core.model.ObjectId;
 import io.specferry.core.policy.Action;
 import io.specferry.core.policy.AuditEvent;
@@ -47,7 +49,7 @@ public class JdbcProjectAccessGuard implements ProjectAccessGuard {
     private static final long POLICY_EPOCH_P0 = 0L;
 
     private static final String SELECT_PROJECT_WORKSPACE =
-            "SELECT workspace_id FROM " + AuthSchema.TABLE_PROJECT + " WHERE id = ?";
+            "SELECT workspace_id FROM " + AuthSchema.TABLE_PROJECT + " WHERE id = ? AND state <> 'DELETED'";
 
     private final JdbcTemplate jdbcTemplate;
 
@@ -71,6 +73,21 @@ public class JdbcProjectAccessGuard implements ProjectAccessGuard {
     @Override
     public void checkContractRead(ObjectId projectId, ObjectId actorId) {
         authorize(projectId, actorId, Action.CONTRACT_READ);
+    }
+
+    @Override
+    public void checkLineRead(ObjectId projectId, ObjectId lineId, ObjectId actorId) {
+        checkContractRead(projectId, actorId);
+        jdbcTemplate.query("""
+                SELECT p.state, p.archived_at, l.archived_at
+                FROM project p JOIN project_line l ON p.id = l.project_id
+                WHERE p.id = ? AND l.line_id = ?
+                """, rs -> {
+            if ("ARCHIVED".equals(rs.getString(1)) || rs.getObject(2) != null) {
+                throw new ProjectArchivedException("项目已归档");
+            }
+            if (rs.getObject(3) != null) throw new LineArchivedException("协作线已归档");
+        }, projectId.toBytes(), lineId.toBytes());
     }
 
     /** 授权主体对项目执行目标动作：回查空间归属 → 策略判定 → 拒绝审计后抛 403。 */

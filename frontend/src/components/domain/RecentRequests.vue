@@ -25,6 +25,7 @@ const recent = computed(() =>
       return {
         index,
         time: row[1],
+        elapsed: row[2],
         snap,
         address: apis.maskRequestUrl(snap?.maskedUrl || snap?.url || '', target?.idx ?? -1),
         target,
@@ -51,24 +52,27 @@ const recent = computed(() =>
       <template v-if="h.snap">
         <span>{{ h.snap.method }} {{ h.snap.name || '未记录名称' }}</span>
         <span>{{ h.snap.envName || '未记录环境' }} · {{ h.mode }}</span>
-        <span class="tag" :class="{ failed: !h.snap.ok }">
+        <span class="tag" :class="{ failed: !h.snap.ok || (h.snap.status ?? 0) >= 400 }">
           {{ h.snap.status || h.snap.phase || '未收到响应' }}
           <template v-if="h.snap.redirects?.length">
             · 重定向 {{ h.snap.redirects.length }} 跳</template
           >
         </span>
+        <span>{{ h.elapsed }} ms</span>
+        <button v-if="h.snap.requestId && h.snap.requestId !== apis.liveRow?.requestId && apis.hasStoredResponse(h.snap.requestId)"
+          type="button" class="link" :disabled="apis.loading || apis.wsOpen"
+          @click="apis.viewStoredResponse(h.snap.requestId); emit('dismiss')">查看这次响应</button>
         <code>{{ h.address || '未记录地址' }}</code>
       </template>
       <span v-if="h.reason" class="reason">{{ h.reason }}</span>
-      <button
-        v-else-if="h.target && apis.canAct('send')"
-        class="link"
-        type="button"
-        :disabled="apis.sending"
-        @click="activate(h.index, h.target.original ? h.snap?.requestId : undefined)"
-      >
-        {{ h.target.original ? '按原条件重试' : '预览本次发送' }}
-      </button>
+      <template v-else-if="h.target && apis.canAct('send')">
+        <button v-if="h.target.original" class="link" type="button" :disabled="apis.sending"
+          title="复用本次会话的请求快照，不重跑脚本和断言"
+          @click="activate(h.index, h.snap?.requestId)">按原条件重试</button>
+        <span v-else class="reason">快照不可用或当前条件已变，请核对环境、凭据和文件。</span>
+        <button class="link" type="button" :disabled="apis.sending"
+          title="按当前设置重新计算变量并发送" @click="activate(h.index)">预览本次发送</button>
+      </template>
     </div>
   </section>
 </template>

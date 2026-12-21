@@ -35,6 +35,7 @@ const router = createRouter({
     },
     { path: '/catalog', name: 'catalog', component: () => import('@/views/apis/CatalogView.vue') },
     { path: '/models', name: 'models', component: () => import('@/views/models/ModelsView.vue') },
+    { path: '/canvas', name: 'canvas', component: () => import('@/views/test/TestView.vue') },
     { path: '/test', name: 'test', component: () => import('@/views/test/TestView.vue') },
     { path: '/docs', name: 'docs', component: () => import('@/views/docs/DocumentManager.vue') },
     { path: '/sync', name: 'sync', component: () => import('@/views/sync/SyncView.vue') },
@@ -67,6 +68,11 @@ const router = createRouter({
 // F-02：会话恢复（/auth/me）完成前挂起判定（ready 门），直达 URL 与 SPA 导航行为一致；
 // init 为幂等共享 Promise，与 App.vue 启动调用共用同一次恢复，不重复请求。
 router.beforeEach(async (to) => {
+  if (to.name === 'test' && to.query.canvas === '1') {
+    const query = { ...to.query }
+    delete query.canvas
+    return { path: '/canvas', query, hash: to.hash, replace: true }
+  }
   const session = useSession()
   const platform = usePlatform()
   if(to.path==='/settings' && to.query.create==='http')return {path:'/api',query:{create:'http'},replace:true}

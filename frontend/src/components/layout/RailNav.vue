@@ -40,7 +40,7 @@ const nav = computed(() => session.pagesForRole().filter((d) => topSections.incl
         @click="run('go:' + n.key)"
       >
         <AppIcon :name="n.icon" :size="21" />{{
-          n.key === 'api' ? '接口' : n.key === 'catalog' ? '协议' : '模型'
+          n.key === 'api' ? '接口' : n.key === 'catalog' ? '协议' : n.key === 'canvas' ? '画布' : '模型'
         }}
       </button>
       <span class="grow"></span>

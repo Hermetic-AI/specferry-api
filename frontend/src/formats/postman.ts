@@ -12,6 +12,7 @@ import type { ApiItem, AuthConfig, BodyFieldRow, BodyType, HttpMethod, ParamRow 
 import { methods } from '@/mocks/apis'
 import type { Environment } from '@/mocks/project'
 import { isPlaceholderSecretValue, SECRET_MASK } from '@/vars/mask'
+import { displayUrl, sensitiveVariableKeys } from '@/vars/sanitize'
 import type { ConversionResult, ImportPreview } from './types'
 
 /* ================================================================== */
@@ -828,13 +829,15 @@ export function exportPostmanEnv(
   env: Environment,
   opts: { includeSecrets?: boolean } = {},
 ): string {
+  const sensitive = sensitiveVariableKeys(env.vars)
   const data = {
     id: env.id,
     name: env.name,
     _postman_variable_scope: 'environment',
     values: env.vars.map((v) => ({
       key: v.key,
-      value: !opts.includeSecrets && v.secret && v.value ? SECRET_MASK : v.value,
+      value: opts.includeSecrets ? v.value
+        : sensitive.has(v.key) && v.value ? SECRET_MASK : displayUrl(v.value),
       type: v.secret ? 'secret' : 'default',
       enabled: v.enabled !== false,
     })),

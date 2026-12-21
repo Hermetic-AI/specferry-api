@@ -2,6 +2,7 @@ package io.specferry.apps.server.service;
 
 import io.specferry.apps.server.api.dto.ImportOpenApiResponse;
 import io.specferry.apps.server.api.dto.OpenApiExportFile;
+import io.specferry.apps.server.api.dto.OpenApiExportPreview;
 import io.specferry.tooling.formats.OpenApiParseException;
 
 /**
@@ -90,7 +91,7 @@ public interface ImportExportService {
     /**
      * 导出协作线为 OpenAPI 文档。
      *
-     * <p>读取 {@code RevisionStore.loadAll} 的活动对象快照后经 encode 重建文档；
+     * <p>读取当前版本的活动对象快照后经 encode 重建文档；
      * encode 抛 {@link IllegalArgumentException}（前置条件不满足，如 settings 重复、
      * folder 重名）映射为 422 VALIDATION_FAILED。
      *
@@ -104,4 +105,10 @@ public interface ImportExportService {
      * @return 文档文本与响应元数据（Content-Type、附件名、blocked 损失条数）
      */
     OpenApiExportFile exportOpenApi(String projectId, String lineId, String format, String principalName);
+
+    OpenApiExportPreview previewExport(String projectId, String lineId, String principalName,
+            OpenApiExportPreview.Selection selection);
+
+    OpenApiExportFile exportOpenApi(String projectId, String lineId, String format, String principalName,
+            OpenApiExportPreview.Selection selection);
 }

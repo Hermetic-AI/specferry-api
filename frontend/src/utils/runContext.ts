@@ -211,6 +211,8 @@ export function planDigestOf(
 /** 行来源字段（每条报告行固化） */
 export interface RunRow {
   key: string
+  /** 历史报告可能没有稳定标识，禁止用行号代替。 */
+  stepId?: string
   /** 该行实际来源运行 runId */
   runId: string
   idx: number
@@ -260,6 +262,12 @@ export interface RunRow {
 
 /** 一份运行报告：固化条件、来源与计数；历史报告不因后续运行被改写 */
 export interface RunReport {
+  projectName?: string
+  revision?: number
+  stepIds?: string[]
+  selectedRowIds?: string[]
+  /** 局部调试的原始步骤范围。按数据行重跑时不得扩大执行范围。 */
+  debugStepIds?: string[]
   configVersion?: string
   id: string
   /** 最近一次并入该报告的 runId */
@@ -388,17 +396,16 @@ export function classifyOutcome(input: OutcomeInput): RunOutcome {
   return 'passed'
 }
 
-/** 报告行身份（用于同条件合并时定位替换行与计算 attempt） */
-export function runRowIdentity(
-  row: Pick<RunRow, 'apiId' | 'iteration' | 'dataRowId' | 'stepIndex'>,
-): string {
-  return `${row.iteration}|${row.dataRowId ?? ''}|${row.stepIndex}|${row.apiId}`
+type RowIdentity = Pick<RunRow, 'apiId' | 'iteration' | 'dataRowId' | 'stepId' | 'stepIndex'>
+
+/** 老报告保留展示和比较能力，重跑入口只接受有稳定步骤 ID 的记录。 */
+export function runRowIdentity(row: RowIdentity): string {
+  return JSON.stringify([row.iteration, row.dataRowId, row.stepId ?? row.stepIndex, row.apiId])
 }
 
-/** 同条件重跑时计算新尝试次数（同身份已有行 → max attempt + 1） */
 export function nextAttemptFor(
-  rows: Array<Pick<RunRow, 'apiId' | 'iteration' | 'dataRowId' | 'stepIndex' | 'attempt'>>,
-  target: Pick<RunRow, 'apiId' | 'iteration' | 'dataRowId' | 'stepIndex'>,
+  rows: Array<RowIdentity & { attempt: number }>,
+  target: RowIdentity,
 ): number {
   const id = runRowIdentity(target)
   let max = 0

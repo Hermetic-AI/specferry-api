@@ -136,10 +136,14 @@ function buildMaps(layers: VarLayer[]): {
 /**
  * 解析字符串中的 {{变量}}。
  * - 密钥语法 {{secret:name}} 只在 secret 命名空间查询，普通变量不会遮蔽
- * - 动态变量 {{$uuid}} 每次出现各产生一个值（随调用计数变化）
+ * - 动态变量 {{$uuid}} 可注入一次执行共用的求值器
  * - 未解析 / 循环 / 超深变量原样保留占位符，并写入 unresolved（含 chain）
  */
-export function resolveVars(input: string, layers: VarLayer[]): ResolveResult {
+export function resolveVars(
+  input: string,
+  layers: VarLayer[],
+  dynamic = dynamicValue,
+): ResolveResult {
   if (input === null || input === undefined) {
     return { text: '', unresolved: [], used: [] }
   }
@@ -174,7 +178,7 @@ export function resolveVars(input: string, layers: VarLayer[]): ResolveResult {
       const name = String(rawName).trim()
       if (!name) return raw
       if (isDynamicName(name)) {
-        const v = dynamicValue(name)
+        const v = dynamic(name)
         if (v === null) {
           report(raw, name, 'missing')
           return raw

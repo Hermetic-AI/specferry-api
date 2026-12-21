@@ -99,7 +99,8 @@ public class ProjectQueryServiceImpl implements ProjectQueryService {
      * default 空间排最前，其余按加入时间，与创建项目时缺省空间的选择顺序一致。
      */
     private static final String SELECT_ACTIVE_WORKSPACES =
-            "SELECT w.id, w.slug, COALESCE(w.display_name,w.slug) AS display_name FROM workspace w"
+            "SELECT w.id, w.slug, COALESCE(w.display_name,w.slug) AS display_name, "
+                    + WorkspaceRoles.IS_ADMIN + " AS manager FROM workspace w"
                     + " JOIN workspace_member wm ON wm.workspace_id = w.id"
                     + " AND wm.user_id = ? AND wm.state = 'ACTIVE'"
                     + " WHERE w.state = 'ACTIVE'"
@@ -192,8 +193,7 @@ public class ProjectQueryServiceImpl implements ProjectQueryService {
                     slug,
                     rs.getString("display_name"),
                     "default".equals(slug),
-                    // 与 createProject 的服务端校验一致：ACTIVE 空间成员即可建项
-                    true);
+                    rs.getBoolean("manager"));
         }, actorId.toBytes());
     }
 

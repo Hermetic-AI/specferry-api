@@ -10,6 +10,7 @@ import AppPop from '@/components/feedback/AppPop.vue'
 import AppToast from '@/components/feedback/AppToast.vue'
 import DemoModal from '@/components/feedback/DemoModal.vue'
 import ConfirmDialog from '@/components/domain/ConfirmDialog.vue'
+import { useDefinitionDrafts } from '@/stores/definitionDrafts'
 import { useUi } from '@/stores/ui'
 import { useApis, useOnlineApis } from '@/stores/apis'
 import { useDataSource } from '@/stores/dataSource'
@@ -24,12 +25,19 @@ const apis = useApis()
 const platform = usePlatform()
 const router = useRouter()
 const workspace = useWorkspace()
+const drafts = useDefinitionDrafts()
+const onlineEditor = useOnlineApis()
+function warnUnsaved(e: BeforeUnloadEvent) {
+  if (drafts.entries.size || apis.items.some(item => item.scratch) ||
+      (platform.isOnline && onlineEditor.items.some(item => item.dirty))) e.preventDefault()
+}
 ui.initTheme()
 useShortcuts()
 
 // 退出或会话失效时收起旧账号的操作面板，桌面端回本机，网页端重新登录。
 watch(() => platform.isOnline, (online, previous) => {
   if (online || !previous) return
+  ui.paletteAboveModal = false
   ui.closeModal()
   ui.closePop()
   const route = router.currentRoute.value
@@ -50,6 +58,7 @@ let offMenu: (() => void) | undefined
 let offLink: (() => void) | undefined
 
 onMounted(() => {
+  window.addEventListener('beforeunload', warnUnsaved)
   workspace.startAutoSync()
   const d = desktopApi()
   if (!d) return
@@ -149,6 +158,7 @@ async function openWorkspaceFromDeepLink(target: string): Promise<void> {
 }
 
 onBeforeUnmount(() => {
+  window.removeEventListener('beforeunload', warnUnsaved)
   offMenu?.()
   offLink?.()
 })

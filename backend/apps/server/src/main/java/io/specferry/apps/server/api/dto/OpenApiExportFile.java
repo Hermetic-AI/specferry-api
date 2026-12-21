@@ -8,8 +8,8 @@ package io.specferry.apps.server.api.dto;
  *                         yaml 为 Jackson 默认写法（P0 只保 JSON 的稳定输出）
  * @param contentType      响应 Content-Type（application/json 或 application/yaml）
  * @param filename         附件名（Content-Disposition 用，openapi.json / openapi.yaml）
- * @param blockedLossCount 导出损失中 severity=blocked 的条目数；大于 0 时置
+ * @param warningCount 导出提醒的条目数；大于 0 时置
  *                         {@code X-Specferry-Export-Warnings} 响应头（P0 简化，仅报数量）
  */
-public record OpenApiExportFile(String body, String contentType, String filename, int blockedLossCount) {
+public record OpenApiExportFile(String body, String contentType, String filename, int warningCount) {
 }

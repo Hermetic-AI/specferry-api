@@ -1,14 +1,10 @@
 <script setup lang="ts">
-import { brand } from '@/brand'
-import AppLogo from '@/components/base/AppLogo.vue'
 import { onlineActions } from '@/composables/onlineActions' 
 import { computed, nextTick, ref, watch, watchEffect } from 'vue'
 import { useRoute, useRouter, RouterView } from 'vue-router'
 import RailNav from '@/components/layout/RailNav.vue'
 import TopBar from '@/components/layout/TopBar.vue'
 import StatusBar from '@/components/layout/StatusBar.vue'
-import OnlineTree from '@/components/data/OnlineTree.vue'
-import ModelSide from '@/components/layout/ModelSide.vue'
 import ScenarioSide from '@/components/layout/ScenarioSide.vue'
 import ApiTree from '@/components/data/ApiTree.vue' // 接口文档 / 文档管理共用的目录树
 import { useOnlineWorkbench } from '@/composables/useOnlineWorkbench'
@@ -34,9 +30,9 @@ const { openDetail, openLocal, mode } = useApiNavigation()
 const inTeam = computed(() => dsMode.value === 'online')
 const onlineApi = computed(() => inTeam.value && route.name === 'api')
 const viewKey = computed(() =>
-  inTeam.value && ['api', 'test', 'history'].includes(String(route.name))
-    ? JSON.stringify([platform.user?.userId, platform.projectId, platform.lineId])
-    : dsMode.value,
+  inTeam.value && ['api', 'test', 'canvas', 'models', 'history'].includes(String(route.name))
+    ? JSON.stringify([route.name, platform.user?.userId, platform.projectId, platform.lineId])
+    : `${dsMode.value}:${String(route.name)}`,
 )
 const { sideOpen, sideCollapsed, toggleSide, closeSide, resetTransient } = useShell()
 const contentEl = ref<HTMLElement | null>(null)
@@ -55,11 +51,11 @@ const web = computed(() => session.device === 'web')
 // 路由守卫恢复会话之前，不显示上一次本地集合，避免在线项目首屏串入本地接口。
 const side = computed(() => page.value ? sideSection(page.value) : 'none')
 
-// 网页端「卡片式内容区」：数据模型 / 自动化测试 / 项目设置三区沿用原 projectPage 样式
+// 网页端「卡片式内容区」：自动化测试 / 项目设置沿用原 projectPage 样式
 const cardPage = computed(
   () =>
     web.value && page.value!=='projects' &&
-    (side.value === 'models' || side.value === 'test' || standalone.includes(page.value)),
+    (side.value === 'test' || standalone.includes(page.value)),
 )
 
 // 目录树「打开接口」：接口域状态归 apis store，导航归壳层（原型 originalOpen）。
@@ -162,10 +158,6 @@ const contentFullClass = computed(() => page.value === 'api' && mode.value === '
   <div v-if="page && (page === 'login' || !web || platform.isOnline)" id="shell" :class="{ loginShell: page === 'login' }">
     <RailNav v-if="page !== 'login'" />
     <TopBar v-if="page !== 'login'" />
-    <header v-else id="top" class="row">
-      <AppLogo v-if="brand.logo" />
-      <span class="wordmark">{{ brand.name }}</span>
-    </header>
     <div id="workspace">
       <aside
         v-if="side !== 'none'"
@@ -175,8 +167,6 @@ const contentFullClass = computed(() => page.value === 'api' && mode.value === '
       >
         <ApiTree v-if="side === 'tree'" :key="dsMode" :online-groups="inTeam ? onlineGroups : undefined"
           @toggle-side="toggleSide" @open="selectFromTree" @browse="closeTreeDrawer" />
-        <OnlineTree v-else-if="inTeam && side === 'models'" @toggle-side="toggleSide" />
-        <ModelSide v-else-if="side === 'models'" />
         <template v-else-if="side === 'test'">
           <div id="runOverview"></div>
           <div class="scenarioPane"><ScenarioSide :key="viewKey" /></div>
@@ -197,7 +187,7 @@ const contentFullClass = computed(() => page.value === 'api' && mode.value === '
             </div>
           </template>
         </div>
-        <div v-else-if="inTeam && page === 'test' && !dataSource.onlineSnapshot.value" class="empty">
+        <div v-else-if="inTeam && (page === 'test' || page === 'canvas') && !dataSource.onlineSnapshot.value" class="empty">
           {{ dataSource.onlineError.value ? '无法加载项目接口，请检查项目权限或刷新重试。' : '正在加载项目接口…' }}
         </div>
         <RouterView v-else :key="viewKey" @read="onRead" @go="onGo" @toggle-side="onToggleSide" @open="openApi" />
@@ -210,15 +200,7 @@ const contentFullClass = computed(() => page.value === 'api' && mode.value === '
 <style scoped>
 #shell.loginShell {
   grid-template-columns: 100%;
-}
-#shell.loginShell #top {
-  grid-column: 1;
-  display: flex;
-  align-items: center;
-  height: 56px;
-}
-#shell.loginShell #workspace {
-  grid-column: 1;
+  grid-template-rows: minmax(0, 1fr);
 }
 .scenarioPane {
   display: contents;

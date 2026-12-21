@@ -5,6 +5,11 @@ import type { DocRelease, DocSite } from '@/api/types'
 import { usePlatform } from '@/stores/platform'
 import { usePlatformDocs, type SiteContextSnapshot } from '@/stores/platformDocs'
 import { useUi } from '@/stores/ui'
+import { useRouter } from 'vue-router'
+import { useDataSource } from '@/stores/dataSource'
+import { useSession } from '@/stores/session'
+import { openProjectRequest } from '@/composables/openProjectRequest'
+import MemberSection from './MemberSection.vue'
 import AppIcon from '@/components/icons/AppIcon.vue'
 import STable from '@/components/data/STable.vue'
 import ConfirmDialog from '@/components/domain/ConfirmDialog.vue'
@@ -20,6 +25,7 @@ import type { PlatformErrorInfo } from '@/stores/platform'
  * - 成功状态区分已排队 / 正在构建 / 已构建就绪（是否正在提供服务），不把已排队说成已上线。
  */
 interface DocSectionView {
+  body: string
   objectId: string
   kind: string
   title: string
@@ -40,6 +46,10 @@ import { releaseChanges } from '@/utils/releaseChanges'
 const platform = usePlatform()
 const docs = usePlatformDocs()
 const ui = useUi()
+const router = useRouter()
+const ds = useDataSource()
+const session = useSession()
+const chosen = ref('')
 
 const slug = ref('')
 const canRead = computed(() => platform.isOnline && platform.can('contract.read'))
@@ -57,7 +67,7 @@ const publishNotice = ref<PublishNotice | null>(null)
 
 const currentContent = computed<unknown>(() => {
   const s = site.value
-  return s ? docs.contents[s.siteId] : undefined
+  return s && docs.servingRelease && !docs.error && canRead.value ? docs.contents[s.siteId] : undefined
 })
 const hasContent = computed(() => currentContent.value !== undefined && currentContent.value !== null)
 const contentError = computed<PlatformErrorInfo | null>(() => {
@@ -91,6 +101,7 @@ const docSections = computed<DocSectionView[]>(() => {
     }
     return [
       {
+        body: typeof o['bodyHtml'] === 'string' ? o['bodyHtml'] : '',
         title: o['title'],
         kind: o['kind'],
         objectId: o['objectId'],
@@ -98,6 +109,14 @@ const docSections = computed<DocSectionView[]>(() => {
       },
     ]
   })
+})
+
+const currentSection = computed(() => docSections.value.find(s => s.objectId === chosen.value) ??
+  docSections.value.find(s => s.kind === 'operation') ?? docSections.value[0])
+const canDebug = computed(() => {
+  const rel = docs.servingRelease
+  return session.can('run') && rel && rel.lineId === platform.lineId && rel.rev === ds.onlineSnapshot.value?.rev &&
+    currentSection.value?.kind === 'operation' && ds.findOnlineById(currentSection.value.objectId)?.kind === 'operation'
 })
 
 function shortId(id: string): string {
@@ -546,14 +565,19 @@ onBeforeUnmount(() => {
               <template v-if="docViewGeneratedAt"> · 生成于 {{ docViewGeneratedAt }}</template>
               · 章节 {{ docSections.length }}
             </p>
-            <STable v-if="docSections.length" :heads="['章节标题', '类型', '对象 ID', '父级']">
-              <tr v-for="(sec, i) in docSections" :key="i">
-                <td>{{ sec.title }}</td>
-                <td><span class="tag">{{ sec.kind }}</span></td>
-                <td class="mono">{{ sec.objectId }}</td>
-                <td class="mono">{{ sec.parentId ?? '—' }}</td>
-              </tr>
-            </STable>
+            <template v-if="currentSection">
+              <label>已发布章节
+                <select class="field" :value="currentSection.objectId"
+                  @change="chosen = ($event.target as HTMLSelectElement).value">
+                  <option v-for="sec in docSections" :key="sec.objectId" :value="sec.objectId">
+                    {{ sec.title }} · {{ sec.kind }} · {{ sec.objectId }}
+                  </option>
+                </select>
+              </label>
+              <button v-if="canDebug" class="link" @click="openProjectRequest(router, currentSection.objectId)">去调试</button>
+              <small v-else-if="currentSection.kind === 'operation'">仅当前协作线同版本且可运行的接口可直接调试</small>
+              <MemberSection v-if="currentSection.body" :body="currentSection.body" />
+            </template>
             <p v-else class="sub">DocView 暂无章节。</p>
           </template>
         </div>
@@ -562,7 +586,7 @@ onBeforeUnmount(() => {
         <STable v-if="docs.pagedReleases.length" :heads="['版本', 'rev', '状态', '创建人', '操作']">
           <tr v-for="r in docs.pagedReleases" :key="r.releaseId">
             <td class="mono">{{ r.releaseId }}</td>
-            <td>r{{ r.rev }}</td>
+            <td>{{ platform.lines.find(l => l.lineId === r.lineId)?.name || r.lineId }} · r{{ r.rev }}</td>
             <td>
               <span class="badge">{{ releaseStateLabel(r, site.currentReleaseId) }}</span>
               <span v-if="r.releaseId === site.currentReleaseId" class="tag" style="margin-left: 4px">

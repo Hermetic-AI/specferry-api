@@ -216,7 +216,7 @@ async function onMigrateSecrets(): Promise<void> {
       </p>
       <div class="row" style="flex-wrap: wrap; gap: 8px">
         <button class="btn small" :disabled="workspace.readOnlyPreview && !workspace.ready" @click="workspace.saveCopy()">
-          另存当前集合副本
+          另存当前集合恢复副本（可能含凭据，仅限本机）
         </button>
         <button class="btn small" @click="workspace.clearPreviewError()">忽略错误</button>
       </div>
@@ -302,7 +302,7 @@ async function onMigrateSecrets(): Promise<void> {
                       切换
                     </button>
                     <button class="link" @click="startRename(c.id, c.name)">重命名</button>
-                    <button class="link" @click="onExportCollection(c.id)">导出</button>
+                    <button class="link" @click="onExportCollection(c.id)">导出脱敏副本</button>
                     <button
                       v-if="workspace.collections.length > 1 && !workspace.conflict"
                       class="link danger"

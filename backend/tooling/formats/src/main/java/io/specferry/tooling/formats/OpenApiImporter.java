@@ -1,7 +1,6 @@
 package io.specferry.tooling.formats;
 
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.specferry.core.model.IrObject;
 import io.specferry.core.model.ObjectKind;
@@ -40,7 +39,7 @@ import java.util.TreeSet;
  * </ul>
  *
  * <p>损失规则：webhooks、不支持递交的 components 子段、pathItem $ref 与 pathItem 级
- * 说明字段、operation 级未表达字段（operationId/deprecated/security/callbacks、tags[1..]）、
+ * 说明字段、operation 级未表达字段（deprecated/callbacks、tags[1..]）、
  * 外链 $ref、info 附加字段、缺失 info.version —— 全部记 warning，不阻断。
  * 结构性错误（无法解析、根非对象、缺 openapi/版本非 3.x、缺 info.title、缺 paths）抛
  * {@link OpenApiParseException}。
@@ -54,7 +53,8 @@ public final class OpenApiImporter {
     private static final Set<String> KNOWN_TOP_LEVEL_KEYS = Set.of("openapi", "info", "paths", "components", "servers", "security", "tags", "webhooks");
 
     /** 已被解码处理的 operation 键；其余记损失。 */
-    private static final Set<String> KNOWN_OPERATION_KEYS = Set.of("tags", "summary", "description", "parameters", "requestBody", "responses");
+    private static final Set<String> KNOWN_OPERATION_KEYS = Set.of("tags", "summary", "description", "parameters",
+            "requestBody", "responses", "operationId", "security");
 
     private static final Set<String> KNOWN_INFO_KEYS = Set.of("title", "version");
 
@@ -113,7 +113,7 @@ public final class OpenApiImporter {
         Map<String, ObjectId> folderIds = new LinkedHashMap<>();
         List<OperationDraft> operations = new ArrayList<>();
         Map<String, JsonNode> schemaNodes = new TreeMap<>();
-        readPaths(paths, losses, folderIds, operations);
+        readPaths(root, losses, folderIds, operations);
         readSchemas(root.get("components"), losses, schemaNodes);
 
         return assemble(settings, folderIds, operations, schemaNodes, losses);
@@ -192,7 +192,8 @@ public final class OpenApiImporter {
     // paths → folder + operation
     // ------------------------------------------------------------------
 
-    private static void readPaths(JsonNode paths, List<ImportLoss> losses, Map<String, ObjectId> folderIds, List<OperationDraft> operations) {
+    private static void readPaths(JsonNode root, List<ImportLoss> losses, Map<String, ObjectId> folderIds, List<OperationDraft> operations) {
+        JsonNode paths = root.get("paths");
         Map<String, JsonNode> sortedPaths = new TreeMap<>();
         for (Map.Entry<String, JsonNode> entry : ((ObjectNode) paths).properties()) {
             sortedPaths.put(entry.getKey(), entry.getValue());
@@ -235,12 +236,12 @@ public final class OpenApiImporter {
                             REASON_OPERATION_FIELDS_DROPPED, "operation 不是对象，该方法未导入"));
                     continue;
                 }
-                operations.add(buildOperation(operation, path, method, pathItemParameters, basePointer, folderIds, losses));
+                operations.add(buildOperation(root, operation, path, method, pathItemParameters, basePointer, folderIds, losses));
             }
         }
     }
 
-    private static OperationDraft buildOperation(JsonNode operation, String path, String method, JsonNode pathItemParameters,
+    private static OperationDraft buildOperation(JsonNode root, JsonNode operation, String path, String method, JsonNode pathItemParameters,
                                                  String basePointer, Map<String, ObjectId> folderIds, List<ImportLoss> losses) {
         String methodKey = method.toLowerCase(Locale.ROOT);
         String methodUpper = method.toUpperCase(Locale.ROOT);
@@ -251,16 +252,23 @@ public final class OpenApiImporter {
         ObjectNode contract = OpenApiCodec.JSON_MAPPER.createObjectNode();
         contract.put("method", methodUpper);
         contract.put("path", path);
+        copyIfPresent(operation.get("operationId"), contract, "operationId");
+        copyIfPresent(operation.get("security"), contract, "security");
         JsonNode operationParameters = operation.get("parameters");
-        JsonNode mergedParameters = mergeParameters(pathItemParameters, operationParameters);
+        JsonNode mergedParameters = mergeParameters(root, pathItemParameters, operationParameters, operationPointer, losses);
         if (mergedParameters != null) {
             contract.set("parameters", mergedParameters);
         }
         if (operation.hasNonNull("requestBody")) {
-            contract.set("requestBody", operation.get("requestBody").deepCopy());
+            contract.set("requestBody", component(root, operation.get("requestBody"), "requestBodies",
+                    operationPointer + "/requestBody", losses));
         }
-        if (operation.hasNonNull("responses")) {
-            contract.set("responses", operation.get("responses").deepCopy());
+        if (operation.path("responses").isObject()) {
+            ObjectNode responses = contract.putObject("responses");
+            for (var entry : operation.get("responses").properties()) {
+                responses.set(entry.getKey(), component(root, entry.getValue(), "responses",
+                        operationPointer + pointer("responses", entry.getKey()), losses));
+            }
         }
 
         ObjectNode manual = null;
@@ -301,23 +309,40 @@ public final class OpenApiImporter {
         return folderIds.computeIfAbsent(tag, key -> ObjectId.newId());
     }
 
-    /** pathItem 级 parameters 在前、operation 级在后，向下合并；任一级缺省返回另一级副本。 */
-    private static JsonNode mergeParameters(JsonNode pathItemParameters, JsonNode operationParameters) {
-        boolean hasPathLevel = pathItemParameters != null && pathItemParameters.isArray();
-        boolean hasOperationLevel = operationParameters != null && operationParameters.isArray();
-        if (hasPathLevel && hasOperationLevel) {
-            ArrayNode merged = OpenApiCodec.JSON_MAPPER.createArrayNode();
-            pathItemParameters.forEach(merged::add);
-            operationParameters.forEach(merged::add);
-            return merged;
+    /** 只内联指定类别的本地引用，schema 仍按模型独立保存。 */
+    private static JsonNode component(JsonNode root, JsonNode source, String section,
+                                      String path, List<ImportLoss> losses) {
+        JsonNode node = source;
+        Set<String> visited = new TreeSet<>();
+        while (node.path(REF_FIELD).isTextual()) {
+            String ref = node.get(REF_FIELD).textValue();
+            if (!ref.startsWith("#/components/" + section + "/") || !visited.add(ref)
+                    || visited.size() > OpenApiCodec.MAX_NESTING_DEPTH || !root.at(ref.substring(1)).isObject()) {
+                losses.add(ImportLoss.blocked(null, path + "/$ref", "UNRESOLVED_REF",
+                        "无法解析引用 " + ref + "，请补齐或内联后重试"));
+                return source.deepCopy();
+            }
+            node = root.at(ref.substring(1));
         }
-        if (hasPathLevel) {
-            return pathItemParameters.deepCopy();
+        return node.deepCopy();
+    }
+
+    /** 按 in 与 name 合并，操作级定义覆盖同名的路径级参数。 */
+    private static JsonNode mergeParameters(JsonNode root, JsonNode pathLevel, JsonNode opLevel,
+                                            String path, List<ImportLoss> losses) {
+        Map<String, JsonNode> merged = new LinkedHashMap<>();
+        boolean present = false;
+        for (JsonNode level : new JsonNode[]{pathLevel, opLevel}) {
+            if (level == null || !level.isArray()) continue;
+            present = true;
+            for (int i = 0; i < level.size(); i++) {
+                JsonNode p = component(root, level.get(i), "parameters", path + "/parameters/" + i, losses);
+                String key = p.has("name") && p.has("in")
+                        ? p.path("in").asText() + ":" + p.path("name").asText() : "#" + merged.size();
+                merged.put(key, p);
+            }
         }
-        if (hasOperationLevel) {
-            return operationParameters.deepCopy();
-        }
-        return null;
+        return present ? OpenApiCodec.JSON_MAPPER.createArrayNode().addAll(merged.values()) : null;
     }
 
     private static void reportDroppedOperationFields(JsonNode operation, String operationPointer, List<ImportLoss> losses) {
@@ -357,8 +382,11 @@ public final class OpenApiImporter {
             if ("schemas".equals(section) || "securitySchemes".equals(section)) {
                 continue;
             }
+            boolean inlined = Set.of("parameters", "responses", "requestBodies").contains(section);
             losses.add(ImportLoss.warning(null, pointer("components", section), REASON_COMPONENT_SECTION_UNSUPPORTED,
-                    "components." + section + " 段不在 P0 IR 子集，未导入；如需保留请先展开到 paths/schemas"));
+                    "components." + section + (inlined
+                            ? " 中直接引用的定义按接口展开，组件名称和未引用的定义不保留"
+                            : " 段不在 P0 IR 子集，未导入；如需保留请先展开到 paths/schemas")));
         }
     }
 

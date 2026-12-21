@@ -238,52 +238,41 @@ function isQuotaError(err: unknown): boolean {
 
 /**
  * Web 端完整下载：优先 showSaveFilePicker 获取可写流并流式写响应（PNG/PDF 等二进制字节一致）；
- * 不支持时退回独立 fetch → Blob → 触发下载。整个过程不进入响应快照，失败/中断不自动重发。
+ * 没有选择器时才退回独立 fetch → Blob。选择失败或取消均不发起请求。
  */
 export async function downloadWeb(
   req: ExecRequest,
   defaultName: string,
   signal?: AbortSignal,
 ): Promise<ExecDownloadResult> {
+  if (!['GET', 'HEAD'].includes(req.method))
+    return { ok: false, error: '重新请求仅支持 GET / HEAD' }
   const headers = new Headers(req.headers)
   if (req.token && !headers.has('Authorization'))
     headers.set('Authorization', 'Bearer ' + req.token)
-  const built = buildFetchBody(req)
-  if (built.error) return { ok: false, error: built.error }
-  const methodUpper = req.method.toUpperCase()
-  const hasBody = built.body !== undefined && !['GET', 'HEAD'].includes(methodUpper)
-  if (hasBody) {
-    if (built.isFormData) headers.delete('Content-Type')
-    else if (built.contentType && !headers.has('Content-Type'))
-      headers.set('Content-Type', built.contentType)
-    else if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json')
-  }
   const init: RequestInit = {
     method: req.method,
     headers,
-    body: hasBody ? built.body : undefined,
     signal,
     credentials: 'omit',
-    redirect: 'follow',
+    redirect: req.followRedirects === false ? 'error' : 'follow',
   }
 
   const picker = (window as unknown as { showSaveFilePicker?: ShowSaveFilePicker }).showSaveFilePicker
-  let handle: FileHandleLike | undefined
   if (typeof picker === 'function') {
+    let handle: FileHandleLike
     try {
       handle = await picker.call(window, { suggestedName: defaultName })
     } catch (err) {
       if (isCancelError(err)) return { ok: false, cancelled: true, error: '用户取消了保存' }
-      // 非安全上下文 / 权限限制：退回 Blob 下载
-      handle = undefined
+      return { ok: false, error: '无法选择保存位置，未重新发起请求。' }
     }
-  }
-
-  if (handle) {
+    if (!handle) return { ok: false, cancelled: true, error: '未选择保存位置' }
     let writer: WritableStreamLike
     try {
       writer = await handle.createWritable()
     } catch (err) {
+      if (isCancelError(err)) return { ok: false, cancelled: true, error: '用户取消了保存' }
       return { ok: false, error: '无法创建写入流：' + errorMessage(err) }
     }
     let res: Response

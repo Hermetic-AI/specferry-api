@@ -1,4 +1,4 @@
-import { protoOf, protocolName, type ProtoKind } from '@/mocks/apis'
+import { protoOf, protocolName, type ProtoKind, type ApiItem } from '@/mocks/apis'
 import { nextTick, ref } from 'vue'
 import { platformApi } from '@/api/platform'
 import type { ChangeItem } from '@/api/types'
@@ -39,7 +39,7 @@ export function onlineActions() {
     platform = usePlatform(),
     ui = useUi(),
     store = useOnlineApis()
-  const snap = ds.onlineSnapshot.value
+  let snap = ds.onlineSnapshot.value
   const account = platform.user?.userId
   const key = ds.onlineContextKey.value
   const folders = ds.onlineObjects.value.filter((o) => o.kind === 'folder')
@@ -120,6 +120,18 @@ export function onlineActions() {
       release()
     }
   }
+  // 仅在自己的提交成功且仍是同一条定义时合回调试值。域名来自用户原先的调试地址。
+  function restoreDebug(item: ApiItem, saved: ApiItem, path: string) {
+    if (saved.docEndpoint?.path !== path || saved.m !== item.m) return
+    const prefix = item.url.match(/^(?:https?:\/\/[^/?#]+|\{\{[^{}]+\}\})/i)?.[0] ?? ''
+    const suffix = item.url.match(/[?#].*$/)?.[0] ?? ''
+    const url = contractPath(item.url) === path ? item.url :
+      prefix + path.replaceAll(/\{([\w.-]+)\}/g, '{{$1}}') + suffix
+    const { params, headers, body, bodyType, bodyFields, auth, token, authConfig, pre, post, assert,
+      assertRules, timeoutMs, followRedirects, examples, defaultExampleId, dirty } = item
+    Object.assign(saved, { url, params, headers, body, bodyType, bodyFields, auth, token,
+      authConfig, pre, post, assert, assertRules, timeoutMs, followRedirects, examples, defaultExampleId, dirty })
+  }
   async function saveDocumentation(
     id: string,
     draft: DocumentationDraft,
@@ -138,14 +150,20 @@ export function onlineActions() {
       return
     }
     const object = applyOnlineDocumentation(obj.raw, draft)
-    return submit(
+    const previous = store.items.find(item => item.id === id)
+    const ok = await submit(
       [{ op: 'upsert', object, ifDigest: obj.digest }],
       '接口文档已保存',
     )
+    const saved = store.items.find(item => item.id === id)
+    if (ok && previous && saved && current() && previous.docEndpoint?.path !== draft.path &&
+        JSON.stringify((obj.raw.contract as Record<string, unknown>)?.parameters) === JSON.stringify(object.contract.parameters))
+      restoreDebug(previous, saved, draft.path)
+    return ok
   }
   function edit(id?: string, parent = '', type: ProtoKind = 'HTTP', startCurl = false) {
     if (!valid()) return
-    const obj = id ? ds.findOnlineById(id) : undefined
+    let obj = id ? ds.findOnlineById(id) : undefined
     const item = id ? store.items.find((x) => x.id === id) : undefined
     if (id && (!obj || !item)) return
     const group = Math.max(0, folders.findIndex((f) => f.id === (obj?.raw.parentId || parent)) + 1)
@@ -153,7 +171,7 @@ export function onlineActions() {
     const initial = {
       name: item?.name ?? '',
       verb: item?.m ?? 'GET',
-      endpoint: item?.url ?? '',
+      endpoint: kind === 'HTTP' && item?.url.startsWith('{{') ? contractPath(item.url) : item?.url ?? '',
       group,
       auth: '无需认证',
       config: item?.config ?? {},
@@ -167,10 +185,24 @@ export function onlineActions() {
         onlineFolders: options,
         initial,
         canName: platform.can('manual.write'),
-        onSubmit: (input: CreatePayload) => {
+        onReload: async () => {
+          if (!current() || writing.value) return
+          await ds.refreshOnline()
+          if (!current() || ds.onlineError.value || !ds.onlineSnapshot.value) return
+          const latest = id ? ds.findOnlineById(id) : undefined
+          if (id && latest?.kind !== 'operation') return
+          snap = ds.onlineSnapshot.value
+          obj = latest
+          return ['版本 r' + snap.rev, latest?.name, latest?.method, latest?.path].filter(Boolean).join(' · ')
+        },
+        onSubmit: async (input: CreatePayload) => {
           const special = input.kind !== 'HTTP'
           const path = special ? '/' + input.endpoint.replace(/^[a-z]+:\/\//i, '').replace(/^\/+/, '') : contractPath(input.endpoint)
           const parentId = folders[input.group - 1]?.id ?? ''
+          if (parentId && ds.findOnlineById(parentId)?.kind !== 'folder') {
+            ui.toast('原目录已移除，请重新选择有效目录')
+            return false
+          }
           const form = {
             ...(obj ? operationFormFrom(obj.raw) : { description: '' }),
             method: input.verb,
@@ -214,21 +246,31 @@ export function onlineActions() {
           }
           const imp = input.imported
           if (imp) {
-            object.contract = { ...object.contract as object, parameters: [...(imp.params ?? []), ...(imp.headers ?? [])]
-              .filter(row => row[0].trim())
-              .map(row => ({ name: row[0], in: row[2].toLowerCase(), schema: { type: 'string' } })) }
+            // 重复值只保留在试调中。契约按位置和名称声明一次，不能覆盖已有参数说明。
+            const contract = object.contract as Record<string, unknown>
+            const parameters = Array.isArray(contract.parameters) ? [...contract.parameters] : []
+            for (const [name, , location] of [...(imp.params ?? []), ...(imp.headers ?? [])]) {
+              const where = location.toLowerCase()
+              if (!name.trim() || parameters.some(p => p.in === where && p.name === name)) continue
+              parameters.push({ name, in: where, schema: { type: 'string' } })
+            }
+            object.contract = { ...contract, parameters }
           }
-          void submit(
+          const ok = await submit(
             [{ op: 'upsert', object, ...(obj ? { ifDigest: obj.digest } : {}) }],
             obj ? '接口已更新' : '接口已创建',
             target,
-          ).then(ok => {
-            if (!ok || !imp || !current()) return
-            const saved = store.items.find(x => x.id === target)
-            if (saved) Object.assign(saved, imp, {
-              url: imp.url && contractPath(imp.url) === path ? imp.url : saved.url,
-            })
+          )
+          if (!ok || !current()) return false
+          const saved = store.items.find(x => x.id === target)
+          if (saved && !special && item && obj &&
+              JSON.stringify((obj.raw.contract as Record<string, unknown>)?.parameters) ===
+              JSON.stringify((object.contract as Record<string, unknown>)?.parameters))
+            restoreDebug(item, saved, path)
+          if (saved && imp && saved.docEndpoint?.path === path) Object.assign(saved, imp, {
+            url: imp.url && contractPath(imp.url) === path ? imp.url : saved.url,
           })
+          return true
         },
       },
     })

@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { useRoute } from 'vue-router'
+import { useApiNavigation } from '@/composables/useApiNavigation'
 import { useApis } from '@/stores/apis'
 import { useProject } from '@/stores/project'
 import { useSession } from '@/stores/session'
-import { usePlatform } from '@/stores/platform'
 import { useUi } from '@/stores/ui'
 import AppIcon from '@/components/icons/AppIcon.vue'
 import STable from '@/components/data/STable.vue'
@@ -12,9 +12,6 @@ import JsonViewer from '@/components/domain/JsonViewer.vue'
 import PublishModal from './PublishModal.vue'
 import MarkdownExport from './MarkdownExport.vue'
 import DocNoteModal from './DocNoteModal.vue'
-import { useSiteVersion } from '@/composables/useSiteVersion'
-import ReleaseComparison from './ReleaseComparison.vue'
-import SitePublishPanel from './SitePublishPanel.vue'
 import { methodLabel } from '@/mocks/project'
 import type { ResponseExample } from '@/mocks/apis'
 import { pickExample, examplePayload } from '@/utils/examples'
@@ -25,17 +22,12 @@ import { pickExample, examplePayload } from '@/utils/examples'
  */
 const TABS = ['接口说明', 'Markdown', '发布记录']
 
-const router = useRouter()
+const nav = useApiNavigation()
 const route = useRoute()
 const apis = useApis()
 const project = useProject()
 const session = useSession()
-const platform = usePlatform()
-const { release } = useSiteVersion()
 const ui = useUi()
-
-/** 在线模式：使用成员站真实站点/发布数据，不展示本地模拟版本 */
-const online = computed(() => platform.isOnline)
 
 // 对应原型 changePage 的 view = 0（进入页面时页签复位）
 onMounted(() => {
@@ -74,12 +66,6 @@ function applyFocus(raw: unknown): void {
   void nextTick(() => {
     document.getElementById('doc-api-detail')?.scrollIntoView({ block: 'center' })
   })
-}
-
-/** 在调试页打开（约定 /api?item={itemId}，接收端由调试页实现） */
-function onDebugFocus(): void {
-  if (!project.guard('try')) return
-  router.push({ path: '/api', query: { item: current.value.id } })
 }
 
 // 已在文档页时再次携带 focus 跳转（如全局命令面板）同样定位
@@ -161,8 +147,7 @@ function onDocChange(e: Event): void {
 /** 去调试（原型 action "try"：打开接口并跳转调试） */
 function onTry(): void {
   if (!project.guard('try')) return
-  apis.openItem(apis.current)
-  router.push('/api')
+  nav.openLocal(apis.current)
 }
 
 /** Markdown（原型 action "md"，此处经弹窗展示后复制 / 下载） */
@@ -171,17 +156,12 @@ function onMd(): void {
   ui.openModal({ title: 'Markdown 源文件', component: MarkdownExport })
 }
 
-/** 发布文档（在线模式切到成员站发布面板，本地模式为模拟发布流程预览弹窗） */
+/** 此组件只在本地工作台挂载。 */
 function onPublish(): void {
-  if (online.value) {
-    project.view = 2
-    return
-  }
   if (!project.guard('publish')) return
   ui.openModal({ title: '发布流程预览（本地模拟）', component: PublishModal })
 }
 
-/** 切换页签（在线模式进入发布记录时由成员站面板加载真实数据） */
 function onTab(i: number): void {
   project.view = i
 }
@@ -201,39 +181,25 @@ function onEditDoc(): void {
   <article class="page">
     <div class="spread">
       <div>
-        <h1>文档管理</h1>
-        <p v-if="online" class="sub measured">
-          {{
-            platform.currentProject?.displayName || platform.currentProject?.slug || '未选择项目'
-          }}
-          /
-          {{ platform.currentLine?.name || '未选择协作线' }}
-          <template v-if="platform.currentLine">
-            · 协作线最新 r{{ platform.currentLine.rev }}</template
-          >
-        </p>
-        <p v-else class="sub measured">{{ apis.collection.name }} / 开发者文档 · 本地预览</p>
+        <h2>本地预览</h2>
+        <p class="sub measured">{{ apis.collection.name }} / 开发者文档</p>
       </div>
       <div class="row publishingActions">
         <button v-if="session.permitted('md')" class="btn" title="Markdown" @click="onMd">
           <AppIcon name="download" :size="16" />Markdown
         </button>
         <span class="tag">{{
-          online
-            ? release
-              ? '成员站在用 r' + release.rev
-              : '成员站尚未核对'
-            : project.published
+          project.published
               ? '本地模拟发布 v1.4'
               : '演示版本 v1.3 · 成员站版本未获取'
         }}</span>
         <button
           v-if="session.permitted('publish')"
           class="btn primary"
-          :title="online ? '发布文档' : '预览发布流程（本地模拟，不会同步到成员站点）'"
+          title="预览发布流程（本地模拟，不会同步到成员站点）"
           @click="onPublish"
         >
-          <AppIcon name="send" :size="16" />{{ online ? '发布文档' : '预览发布流程' }}
+          <AppIcon name="send" :size="16" />预览发布流程
         </button>
       </div>
     </div>
@@ -249,12 +215,7 @@ function onEditDoc(): void {
       </button>
     </div>
 
-    <!-- 发布记录：在线模式展示真实成员站与发布记录；本地模式为模拟记录 -->
-    <template v-if="project.view === 2 && online">
-      <ReleaseComparison />
-      <SitePublishPanel />
-    </template>
-    <template v-else-if="project.view === 2">
+    <template v-if="project.view === 2">
       <p class="sub">本地模拟发布记录（仅保存在本机，不会同步到成员站点）</p>
       <STable :heads="['版本', '发布人', '可见范围', '状态']">
         <tr v-if="project.published">
@@ -310,7 +271,7 @@ function onEditDoc(): void {
         </div>
         <div v-if="focused" class="notice" role="status">
           已定位指定接口：<b>{{ current.name }}</b>
-          <button type="button" class="link" @click="onDebugFocus">在调试页打开</button>
+          <button type="button" class="link" @click="onTry">在调试页打开</button>
         </div>
         <div id="doc-api-detail" :class="{ 'doc-focus': focused }">
           <h2>{{ current.name }}</h2>

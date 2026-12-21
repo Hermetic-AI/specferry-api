@@ -7,10 +7,11 @@ import {
   type SpaceMember,
 } from '@/api/management'
 import { platformErrorInfo, usePlatform } from '@/stores/platform'
-import { useUi } from '@/stores/ui'
+import { useUi, type PopItem } from '@/stores/ui'
 import { useActions } from '@/composables/useActions'
 import { useSession } from '@/stores/session'
 import { fallbackSlug, nameSlug } from '@/utils/managementSlug'
+import ShareImpact from '@/views/docs/ShareImpact.vue'
 
 import AppIcon from '@/components/icons/AppIcon.vue'
 import { useRouter } from 'vue-router'
@@ -59,12 +60,32 @@ type Action =
   | '编辑项目'
   | '归档项目'
   | '恢复项目'
+  | '删除项目'
   | '添加成员'
   | '修改角色'
   | '移除成员'
 const action = ref<Action>()
 const project = ref<ManagedProject>()
 const member = ref<SpaceMember>()
+const canCreateSpace = computed(() => spaces.value.some((s) => s.state === 'ACTIVE' && s.canManage))
+const canCreateProject = computed(() => space.value?.state === 'ACTIVE' && space.value.canManage)
+const crumbProject = computed(() =>
+  action.value
+    ? project.value
+    : tab.value === '项目'
+      ? projects.value.find((p) => p.projectId === platform.projectId && p.state === 'ACTIVE')
+      : undefined,
+)
+const confirmation = computed(() =>
+  action.value === '删除项目'
+    ? project.value?.displayName
+    : action.value === '删除空间'
+      ? space.value?.displayName
+      : undefined,
+)
+function spaceName(s: ManagedSpace) {
+  return s.displayName === 'default' ? '默认空间' : s.displayName
+}
 const name = ref('')
 const slug = ref('')
 const role = ref('developer')
@@ -74,7 +95,7 @@ const details = computed(() =>
   ['新建空间', '编辑空间', '新建项目', '编辑项目'].includes(action.value || ''),
 )
 const destructive = computed(() =>
-  ['归档空间', '删除空间', '移除成员', '归档项目'].includes(action.value || ''),
+  ['归档空间', '删除空间', '移除成员', '归档项目', '删除项目'].includes(action.value || ''),
 )
 const roleForm = computed(() => action.value === '添加成员' || action.value === '修改角色')
 const hint = computed(() => {
@@ -86,9 +107,11 @@ const hint = computed(() => {
     case '恢复空间':
       return '空间会重新出现在工作台，已归档的项目需要单独恢复。'
     case '归档项目':
-      return '项目将从工作台隐藏，当前项目归档后会切换到其他可用项目。可从已归档项目恢复。'
+      return '项目将从工作台隐藏。成员站暂停访问和发布，对外分享链接暂停访问。归档后请核对同步绑定，可从已归档项目恢复。'
+    case '删除项目':
+      return '删除后无法再从已归档项目恢复。请输入项目名称确认。'
     case '恢复项目':
-      return '恢复后，有读取权限的成员可在工作台重新打开此项目。'
+      return '有读取权限的成员可重新打开项目和成员站。创建者仍有读取和发布权限时，未到期且未撤销的对外分享链接将重新可读。'
     case '移除成员':
       return '将撤销该成员在本空间和下属项目的全部角色，并使其现有登录失效。'
     case '修改角色':
@@ -155,6 +178,48 @@ function cancel() {
   action.value = undefined
   error.value = ''
 }
+function menu(event: MouseEvent, target: ManagedSpace, p?: ManagedProject) {
+  const anchor = event.currentTarget
+  if (!(anchor instanceof HTMLElement) || busy.value || !(p ?? target).canManage) return
+  const items: (PopItem & { action: Action })[] = []
+  if (p) {
+    if (p.state === 'ACTIVE') {
+      items.push(
+        { action: '编辑项目', label: '编辑项目', icon: 'pencil' },
+        { action: '归档项目', label: '归档项目', icon: 'history' },
+      )
+    } else {
+      items.push(
+        { action: '恢复项目', label: '恢复项目', icon: 'undo' },
+        { action: '删除项目', label: '删除项目', icon: 'trash-2', danger: true },
+      )
+    }
+  } else if (target.state === 'ACTIVE') {
+    items.push(
+      { action: '新建项目', label: '新建项目', icon: 'plus' },
+      { action: '编辑空间', label: '编辑空间', icon: 'pencil' },
+    )
+    if (target.slug !== 'default')
+      items.push({ action: '归档空间', label: '归档空间', icon: 'history' })
+  } else {
+    items.push(
+      { action: '恢复空间', label: '恢复空间', icon: 'undo' },
+      { action: '删除空间', label: '删除空间', icon: 'trash-2', danger: true },
+    )
+  }
+  ui.openPop(items, anchor, {
+    keyboardTrigger: anchor,
+    onAction: async (key) => {
+      const item = items.find((i) => i.action === key)
+      if (!item || busy.value) return
+      if (selected.value !== target.workspaceId) {
+        await load('项目', target.workspaceId)
+        if (error.value) return
+      }
+      start(item.action, p)
+    },
+  })
+}
 function start(next: Action, p?: ManagedProject, m?: SpaceMember) {
   error.value = notice.value = ''
   projectKind.value = 'blank'
@@ -192,6 +257,7 @@ async function open(p: ManagedProject) {
 async function save() {
   const op = action.value
   if (!op || busy.value || !platform.isOnline || platform.user?.userId !== account) return
+  if (confirmation.value !== undefined && name.value !== confirmation.value) return
   const id = selected.value
   const body = { displayName: name.value.trim(), slug: slug.value.trim() }
   if (details.value && (!body.displayName || !body.slug)) {
@@ -255,6 +321,9 @@ async function save() {
           ' 条发布记录'
         break
       }
+      case '删除项目':
+        await api.removeProject(project.value!.projectId)
+        break
       case '恢复项目':
         await api.restoreProject(project.value!.projectId)
         tab.value = '项目'
@@ -281,7 +350,15 @@ async function save() {
     await reload()
   } catch (e) {
     const info = platformErrorInfo(e)
-    if (!saved && (info.timeout || info.network)) {
+    if (!saved && info.status === 403) {
+      action.value = undefined
+      await reload().catch(() => {
+        spaces.value = []
+        projects.value = []
+        members.value = []
+      })
+      error.value = message(e)
+    } else if (!saved && (info.timeout || info.network)) {
       action.value = undefined
       error.value = '操作结果待确认，请刷新目录后核对。'
     } else error.value = (saved ? '已保存，目录刷新失败。' : '') + message(e)
@@ -300,28 +377,82 @@ async function save() {
   </div>
   <fieldset v-else class="management" :disabled="busy" :aria-busy="busy">
     <aside class="spaces">
-      <h2><AppIcon name="boxes" />我的空间 <small>{{ spaces.length }}</small></h2>
-      <button
+      <h2>
+        <AppIcon name="boxes" />我的空间 <small>{{ spaces.length }}</small>
+      </h2>
+      <div
         v-for="s in spaces"
         :key="s.workspaceId"
-        :data-space="s.workspaceId"
+        class="spaceRow"
         :class="{ chosen: s.workspaceId === selected }"
-        @click="load('项目', s.workspaceId)"
       >
-        <span class="initial">{{ s.displayName.slice(0, 1) }}</span>
-        <span class="cut">{{ s.displayName === 'default' ? '默认空间' : s.displayName }}</span>
-        <small v-if="s.state === 'ARCHIVED'">已归档</small>
+        <button class="spaceLabel" :data-space="s.workspaceId" @click="load('项目', s.workspaceId)">
+          <span class="initial">{{ spaceName(s).slice(0, 1) }}</span>
+          <span class="cut">{{ spaceName(s) }}</span>
+          <small v-if="s.state === 'ARCHIVED'">已归档</small>
+        </button>
+        <button
+          v-if="s.canManage"
+          class="more"
+          :aria-label="'管理空间 · ' + spaceName(s)"
+          title="空间操作"
+          @click="menu($event, s)"
+        >
+          <AppIcon name="ellipsis" />
+        </button>
+      </div>
+      <button v-if="canCreateSpace" class="link" @click="start('新建空间')">
+        <AppIcon name="plus" />新建空间
       </button>
-      <button class="link" @click="start('新建空间')"><AppIcon name="plus" />新建空间</button>
       <hr />
       <button @click="router.push('/api')"><AppIcon name="chevron-left" />返回调试台</button>
     </aside>
     <div class="directory">
-      <div class="bar" v-if="!action">
-        <h1>
-          {{ space?.displayName === 'default' ? '默认空间' : space?.displayName || '空间与项目' }}
-        </h1>
-        <button class="icon" title="刷新" aria-label="刷新" @click="load()">
+      <div class="bar directoryHead">
+        <nav class="crumbs" aria-label="管理路径">
+          <button class="rootCrumb" aria-label="返回空间与项目" @click="load()">空间与项目</button>
+          <template v-if="space && action !== '新建空间'">
+            <AppIcon name="chevron-right" :size="14" />
+            <button class="cut" :title="spaceName(space)" @click="load('项目')">
+              {{ spaceName(space) }}
+            </button>
+            <button
+              v-if="space.canManage && !action"
+              class="more"
+              title="空间操作"
+              aria-label="空间操作"
+              @click="menu($event, space)"
+            >
+              <AppIcon name="ellipsis" />
+            </button>
+          </template>
+          <template v-if="space && crumbProject">
+            <AppIcon name="chevron-right" :size="14" />
+            <button
+              v-if="crumbProject.canRead && crumbProject.state === 'ACTIVE'"
+              class="cut"
+              :title="crumbProject.displayName"
+              @click="open(crumbProject)"
+            >
+              {{ crumbProject.displayName }}
+            </button>
+            <strong v-else class="cut">{{ crumbProject.displayName }}</strong>
+            <button
+              v-if="!action && crumbProject.canManage"
+              class="more"
+              title="项目操作"
+              aria-label="项目操作"
+              @click="menu($event, space, crumbProject)"
+            >
+              <AppIcon name="ellipsis" />
+            </button>
+          </template>
+          <template v-if="action || (space?.state === 'ACTIVE' && !crumbProject)">
+            <AppIcon name="chevron-right" :size="14" />
+            <strong class="cut">{{ action || tab }}</strong>
+          </template>
+        </nav>
+        <button v-if="!action" class="icon" title="刷新" aria-label="刷新" @click="load()">
           <AppIcon name="refresh-cw" />
         </button>
       </div>
@@ -343,6 +474,7 @@ async function save() {
           ><strong v-if="member"> · {{ member.displayName }}（{{ member.username }}）</strong>
         </p>
         <p>{{ hint }}</p>
+        <ShareImpact v-if="project && (action === '归档项目' || action === '恢复项目')" :project-id="project.projectId" />
         <div v-if="action === '新建项目'" class="choices">
           <button
             type="button"
@@ -383,8 +515,11 @@ async function save() {
             >
           </details></template
         >
-        <label v-if="action === '删除空间'"
-          >确认空间名称<input v-model="name" required autocomplete="off"
+        <label v-if="confirmation !== undefined"
+          >确认{{ action === '删除空间' ? '空间' : '项目' }}名称<input
+            v-model="name"
+            required
+            autocomplete="off"
         /></label>
         <label v-if="action === '添加成员'"
           >平台用户名<input v-model="name" required maxlength="160" autocomplete="off"
@@ -404,7 +539,7 @@ async function save() {
             type="submit"
             class="btn"
             :class="destructive ? 'destructive' : 'primary'"
-            :disabled="action === '删除空间' && name !== space?.displayName"
+            :disabled="confirmation !== undefined && name !== confirmation"
           >
             {{ action === '新建项目' ? '创建并进入' : '确认' + action }}
           </button>
@@ -414,8 +549,12 @@ async function save() {
         <div v-if="space.state === 'ARCHIVED'" class="empty">
           <h3>此空间已归档</h3>
           <p>恢复空间后可查看项目与成员。</p>
-          <button class="btn primary" @click="start('恢复空间')">恢复空间</button>
-          <button class="btn dangerText" @click="start('删除空间')">删除空间</button>
+          <button v-if="space.canManage" class="btn primary" @click="start('恢复空间')">
+            恢复空间
+          </button>
+          <button v-if="space.canManage" class="btn dangerText" @click="start('删除空间')">
+            删除空间
+          </button>
         </div>
         <template v-else>
           <div class="tabs">
@@ -501,7 +640,11 @@ async function save() {
                 aria-label="筛选项目"
                 placeholder="搜索项目名称"
               />
-              <button v-if="tab === '项目' && (rows.length || query)" class="btn primary" @click="start('新建项目')">
+              <button
+                v-if="canCreateProject && tab === '项目' && (rows.length || query)"
+                class="btn primary"
+                @click="start('新建项目')"
+              >
                 ＋ 新建项目
               </button>
             </div>
@@ -519,19 +662,33 @@ async function save() {
                   <span v-if="platform.projectId === p.projectId" class="current">当前项目</span>
                 </button>
                 <div class="projectActions">
-                  <template v-if="p.state === 'ACTIVE'">
-                    <button v-if="p.canRead" class="link" @click="open(p)">打开项目</button>
-                    <button v-if="p.canManage" @click="start('编辑项目', p)">编辑</button>
-                    <button v-if="p.canManage" class="archiveBtn" @click="start('归档项目', p)">
-                      归档
-                    </button>
-                  </template>
-                  <button v-else-if="p.canManage" class="link" @click="start('恢复项目', p)">
+                  <button v-if="p.state === 'ACTIVE' && p.canRead" class="link" @click="open(p)">
+                    打开项目
+                  </button>
+                  <button
+                    v-if="p.state === 'ARCHIVED' && p.canManage"
+                    class="link"
+                    @click="start('恢复项目', p)"
+                  >
                     恢复项目
+                  </button>
+                  <button
+                    v-if="p.canManage"
+                    class="more"
+                    :aria-label="'管理项目 · ' + p.displayName"
+                    title="项目操作"
+                    @click="menu($event, space, p)"
+                  >
+                    <AppIcon name="ellipsis" />
                   </button>
                 </div>
               </div>
-              <div v-if="!busy && !error && !rows.length && !query && tab === '项目'" class="firstProject">
+              <div
+                v-if="
+                  !busy && !error && !rows.length && !query && canCreateProject && tab === '项目'
+                "
+                class="firstProject"
+              >
                 <AppIcon name="layers" :size="32" />
                 <h3>创建第一个项目</h3>
                 <p>在这个空间管理接口、环境和项目成员。</p>
@@ -542,7 +699,7 @@ async function save() {
                   query
                     ? '没有匹配的项目'
                     : tab === '项目'
-                      ? '此空间暂无可见项目，可新建第一个项目。'
+                      ? '此空间暂无可见项目'
                       : '暂无可恢复的项目'
                 }}
               </p>
@@ -550,7 +707,7 @@ async function save() {
           </template>
         </template>
       </template>
-      <div v-else-if="!busy && !error" class="empty">新建一个空间，开始管理项目。</div>
+      <div v-else-if="!busy && !error" class="empty">暂无可见空间</div>
     </div>
   </fieldset>
 </template>
@@ -930,13 +1087,6 @@ h3 {
     margin: 0 auto;
   }
 }
-.archiveBtn {
-  margin-left: auto;
-  color: var(--muted);
-}
-.archiveBtn:hover {
-  color: var(--red);
-}
 .directory .tabs button {
   height: 42px;
   line-height: 1.4;
@@ -945,10 +1095,122 @@ h3 {
 .directory .tabs button[aria-pressed='true'] {
   border-bottom: 0;
 }
-.firstProject { grid-column: 1 / -1; padding: 44px 16px; text-align: center; border: 1px dashed var(--line); border-radius: 14px; background: linear-gradient(var(--soft),var(--bg)); color: var(--accent); }
-.firstProject h3 { color:var(--ink); margin:12px 0 6px; }
-.firstProject p { color:var(--muted); margin:0 0 18px; }
-.spaces h2 small { margin-left:auto; color:var(--muted); }
-.spaces button.chosen { border-radius:10px; box-shadow:inset 3px 0 var(--accent); }
-.projectRow:has(.current) { border-color:var(--accent); }
+.firstProject {
+  grid-column: 1 / -1;
+  padding: 44px 16px;
+  text-align: center;
+  border: 1px dashed var(--line);
+  border-radius: 14px;
+  background: linear-gradient(var(--soft), var(--bg));
+  color: var(--accent);
+}
+.firstProject h3 {
+  color: var(--ink);
+  margin: 12px 0 6px;
+}
+.firstProject p {
+  color: var(--muted);
+  margin: 0 0 18px;
+}
+.spaces h2 small {
+  margin-left: auto;
+  color: var(--muted);
+}
+.spaces .spaceRow.chosen {
+  border-radius: 10px;
+  box-shadow: inset 3px 0 var(--accent);
+}
+.projectRow:has(.current) {
+  border-color: var(--accent);
+}
+
+.spaceRow,
+.crumbs {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  border-radius: 9px;
+}
+.spaceRow {
+  margin-bottom: 4px;
+  padding-right: 8px;
+}
+.spaceRow:not(.chosen):hover {
+  background: var(--hover);
+}
+.spaces .spaceLabel {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding-right: 4px;
+}
+.spaces .spaceLabel:hover {
+  background: transparent;
+}
+.spaceLabel small {
+  white-space: nowrap;
+}
+.management .more {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--muted);
+  margin: 0;
+  padding: 0;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  border-radius: 6px;
+}
+.management .more:hover,
+.management .more:focus-visible {
+  background: var(--light);
+  color: var(--accent);
+  text-decoration: none;
+}
+.projectActions .more {
+  margin-left: auto;
+}
+.crumbs {
+  gap: 7px;
+  font-size: 16px;
+  color: var(--muted);
+}
+.crumbs .cut {
+  min-width: 0;
+  font-weight: 600;
+  color: var(--ink);
+}
+.crumbs .rootCrumb {
+  font-size: 14px;
+}
+.crumbs button:hover {
+  color: var(--accent);
+}
+.crumbs .more {
+  margin-left: -4px;
+}
+.directoryHead {
+  flex-wrap: nowrap;
+}
+@media (max-width: 760px) {
+  .spaceRow {
+    flex: none;
+    max-width: 70vw;
+  }
+  .spaces .spaceLabel {
+    flex: 1;
+  }
+  .crumbs {
+    gap: 4px;
+    font-size: 14px;
+  }
+  .crumbs .rootCrumb,
+  .crumbs .rootCrumb + .ic {
+    display: none;
+  }
+  .directoryHead {
+    margin-bottom: 14px;
+  }
+}
 </style>

@@ -8,6 +8,7 @@ import io.specferry.apps.server.auth.BootstrapAlreadyDoneException;
 import io.specferry.apps.server.auth.BootstrapCodeInvalidException;
 import io.specferry.apps.server.auth.BootstrapRequestException;
 import io.specferry.apps.server.auth.BootstrapService;
+import io.specferry.apps.server.auth.ProfileService;
 import io.specferry.apps.server.auth.TooManyAttemptsException;
 import io.specferry.apps.server.security.SecurityConfig;
 import io.specferry.apps.server.web.TraceIdConfig;
@@ -16,6 +17,7 @@ import io.specferry.core.model.ObjectId;
 import io.specferry.core.policy.AuthenticationFailed;
 import jakarta.servlet.http.HttpSession;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.BeforeEach;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
 import org.springframework.context.annotation.Import;
@@ -35,6 +37,8 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -58,6 +62,15 @@ class AuthApiSliceTest {
 
     @MockitoBean
     private AuthService authService;
+
+    @MockitoBean
+    private ProfileService profiles;
+
+    @BeforeEach
+    void currentProfile() {
+        when(profiles.current(new AuthenticatedUser(ObjectId.of(USER_ID), "alice", "Alice")))
+                .thenReturn(new ProfileService.Profile(USER_ID, "alice", "Alice", null, "portrait"));
+    }
 
     @MockitoBean
     private BootstrapService bootstrapService;
@@ -181,6 +194,35 @@ class AuthApiSliceTest {
                 .andExpect(status().isUnprocessableEntity())
                 .andExpect(jsonPath("$.code").value(ApiError.VALIDATION_FAILED))
                 .andExpect(jsonPath("$.errors[0].field").value("password"));
+    }
+
+    @Test
+    void updatingProfileRequiresLoginAndCsrfAndValidatesFields() throws Exception {
+        var user = new AuthenticatedUser(ObjectId.of(USER_ID), "alice", "Alice");
+        var auth = SecurityMockMvcRequestPostProcessors.authentication(
+                new UsernamePasswordAuthenticationToken(user, null, List.of()));
+        var input = new ProfileService.Update(USER_ID, "小舟", "alice@example.com", "teal");
+        String body = """
+                {"expectedUserId":"%s","displayName":"  小舟  ","email":"alice@example.com","avatar":"teal"}
+                """.formatted(USER_ID);
+        mvc.perform(put(AuthController.PATH_PROFILE).with(csrf()).contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isUnauthorized());
+        mvc.perform(put(AuthController.PATH_PROFILE).with(auth).contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isForbidden());
+        for (String invalid : List.of(body.replace("小舟", ""), body.replace("alice@example.com", "invalid"),
+                body.replace("teal", "unknown"))) {
+            mvc.perform(put(AuthController.PATH_PROFILE).with(auth).with(csrf())
+                            .contentType(MediaType.APPLICATION_JSON).content(invalid))
+                    .andExpect(status().isUnprocessableEntity());
+        }
+        when(profiles.update(user, input))
+                .thenReturn(new ProfileService.Profile(USER_ID, "alice", "小舟", input.email(), input.avatar()));
+        mvc.perform(put(AuthController.PATH_PROFILE).with(auth).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.username").value("alice"))
+                .andExpect(jsonPath("$.displayName").value("小舟"))
+                .andExpect(jsonPath("$.avatar").value("teal"));
     }
 
     @Test

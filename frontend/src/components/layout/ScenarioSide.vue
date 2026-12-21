@@ -25,12 +25,12 @@ const page = computed(() => String(route.name ?? ''))
 
 const editingId = ref<string | null>(null)
 const renameDraft = ref('')
-const renameInput = ref<HTMLInputElement | null>(null)
+const renameInput = ref<HTMLInputElement[]>([])
 
 function startRename(id: string, current: string): void {
   editingId.value = id
   renameDraft.value = current
-  void nextTick(() => renameInput.value?.focus())
+  void nextTick(() => renameInput.value[0]?.focus())
 }
 function commitRename(id: string): void {
   if (editingId.value !== id) return
@@ -130,7 +130,7 @@ function onStopOnError(scId: string, e: Event): void {
       <h2>测试场景</h2>
       <div class="sub">{{ platform.currentProject?.displayName || apis.collection.name }} · {{ scenarios.scenarios.length }} 个场景</div>
     </div>
-    <span class="grow"></span>
+    <i class="grow"></i>
     <button
       type="button"
       class="icon"
@@ -168,14 +168,14 @@ function onStopOnError(scId: string, e: Event): void {
         v-else
         type="button"
         class="projectLinkBtn"
-        :class="{ chosen: page === 'test' && scenarios.activeId === s.id }"
+        :class="{ chosen: (page === 'test' || page === 'canvas') && scenarios.activeId === s.id }"
         :title="`${s.name} · ${s.steps.length} 步（点击载入场景运行）`"
         @click="pickScenario(s.id)"
         @dblclick.stop="startRename(s.id, s.name)"
       >
         <AppIcon name="workflow" :size="16" /><span class="cut">{{ s.name }}</span>
         <em>{{ s.steps.length }}</em>
-        <template v-if="page === 'test' && scenarios.activeId === s.id">
+        <template v-if="(page === 'test' || page === 'canvas') && scenarios.activeId === s.id">
           <AppIcon name="chevron-right" :size="14" />
         </template>
       </button>
@@ -308,6 +308,7 @@ function onStopOnError(scId: string, e: Event): void {
   align-items: center;
   gap: 1px;
 }
+.scRow:focus-within .scActs,
 .scRow:hover .scActs {
   display: inline-flex;
 }

@@ -59,6 +59,7 @@ test('在线导入必须重新确认过期计划，输入变化后计划失效',
   const preview = page.getByRole('button', { name: '预览服务端变更' })
   await preview.click()
   await expect(page.locator('.review-plan')).toContainText('GET /orders')
+  await expect(page.locator('.review-plan')).toContainText('服务端未提供字段明细')
   await text.fill('{"openapi":"3.1.0"}')
   await expect(page.locator('.review-plan')).toHaveCount(0)
   await preview.click()
@@ -67,6 +68,41 @@ test('在线导入必须重新确认过期计划，输入变化后计划失效',
   await page.getByRole('button', { name: '确认按计划导入' }).click()
   await expect(page.locator('.review-plan')).toContainText('第 2 版')
   expect(writes).toEqual([['1', 'plan-1']])
+})
+
+test('在线重导预览逐项标出删除、不兼容和保留的字段，冲突阻止提交', async ({ page }) => {
+  await page.route('**/import/openapi/preview', (route) =>
+    route.fulfill({
+      json: {
+        baseRev: 2,
+        planToken: 'review-2',
+        losses: [],
+        conflicts: [{ reason: 'AUTH_REF_INCOMPATIBLE', message: '请先核对 /execution/authRef' }],
+        changes: [
+          {
+            kind: 'operation', action: 'update', objectId: 'op1', identity: 'GET /orders',
+            fieldChanges: [
+              { path: '/contract/responses/404', reason: 'removed' },
+              { path: '/orderKey', reason: 'retained' },
+            ],
+          },
+          {
+            kind: 'schema', action: 'update', objectId: 's1', identity: 'name=Order',
+            fieldChanges: [{ path: '/schema/properties/id/type', reason: 'incompatible' }],
+          },
+        ],
+      },
+    }),
+  )
+  await page.goto('/formats?target=online')
+  await page.locator('#serverPanel textarea').first().fill('{"openapi":"3.0.3"}')
+  await page.getByRole('button', { name: '预览服务端变更' }).click()
+  const plan = page.locator('.review-plan')
+  await expect(plan).toContainText('将删除 /contract/responses/404')
+  await expect(plan).toContainText('可能不兼容 /schema/properties/id/type')
+  await expect(plan).toContainText('保留现值 /orderKey')
+  await expect(plan).toContainText('请先核对 /execution/authRef')
+  await expect(page.getByRole('button', { name: '确认按计划导入' })).toBeDisabled()
 })
 
 test('在线格式提示只列当前操作支持的文件，窄屏可展开说明', async ({ page }) => {
@@ -204,6 +240,9 @@ test('同一环境换地址只重跑失败行，原报告不变', async ({ page 
     project.envs[0]!.vars[0]!.value = 'https://b.specferry.test'
   })
   await retry.click()
+  await expect(page.locator('.runConfirm')).toContainText('b.specferry.test')
+  expect(hits).toHaveLength(2)
+  await page.getByRole('button', { name: /运行 1 个请求/ }).click()
   await expect(page.locator('#content')).toContainText('历史报告（2）')
   await expect(page.locator('#content')).toContainText(/1 项\s*· 1 通过/)
   expect(hits.filter((x) => x.startsWith('https://b.'))).toEqual(['https://b.specferry.test/b'])

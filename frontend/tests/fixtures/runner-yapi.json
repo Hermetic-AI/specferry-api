@@ -1,0 +1,15 @@
+[
+  {
+    "name": "回显",
+    "list": [
+      {
+        "title": "查询",
+        "method": "GET",
+        "path": "/echo",
+        "res_body_type": "json",
+        "res_body_is_json_schema": true,
+        "res_body": "{\"type\":\"object\",\"properties\":{\"result\":{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"回显标识\"}}}}}"
+      }
+    ]
+  }
+]

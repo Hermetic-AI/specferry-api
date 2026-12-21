@@ -12,7 +12,9 @@ import DropdownMenu from '@/components/domain/DropdownMenu.vue'
 import BranchManagerModal from '@/components/domain/BranchManagerModal.vue'
 import { onlineActions } from '@/composables/onlineActions'
 import { openNewMenu } from '@/composables/useNewMenu'
-import { downloadBundle, type DocFormat } from '@/utils/docBundle'
+import type { DocFormat } from '@/utils/docBundle'
+import { exportDocuments } from '@/views/docs/exportDocuments'
+import { projectRequests } from '@/composables/useOnlineWorkbench'
 import { makeDocumentation } from '@/utils/apiDocumentation'
 import { useEndpointActions } from '@/composables/useEndpointActions'
 import { useApiNavigation } from '@/composables/useApiNavigation'
@@ -61,9 +63,19 @@ function exportMenu(anchor: Element, group?: number, folder = '') {
   ], anchor, { onAction(format) {
     const activeItems = new Set(apis.items)
     if (!canExportMarkdown.value || !targets.every(item => activeItems.has(item))) return ui.toast('项目已更新，请重新选择')
-    const entries = targets.map(item => ({doc:makeDocumentation(item),directory:[groupNames.value[item.g],item.folder].filter(Boolean).join(' / ')}))
-    const message = downloadBundle(title,entries,format as DocFormat)
-    if(message)ui.toast(message)
+    const snapshot = source.onlineSnapshot.value
+    const saved = online ? projectRequests(source.onlineObjects.value) : null
+    const byId = new Map(saved?.items.map(item => [item.id, item]))
+    const items = saved ? targets.flatMap(item => byId.get(item.id) ?? []) : targets
+    if (items.length !== targets.length) return ui.toast('请先保存定义并刷新当前项目')
+    const names = saved?.groups ?? groupNames.value
+    const entries = items.map(item => ({
+      id: item.id, operationId: item.operationId, doc: makeDocumentation(item),
+      directory: [names[item.g], item.folder].filter(Boolean).join(' / '),
+    }))
+    exportDocuments(title, entries, format as DocFormat, () => canExportMarkdown.value &&
+      (online ? !!snapshot && source.onlineSnapshot.value === snapshot && platform.projectId === snapshot.projectId &&
+        platform.lineId === snapshot.lineId && platform.can('contract.read') : targets.every(item => apis.items.includes(item))))
   }})
 }
 function folderMenu(event:MouseEvent,path:string, group:number, folder=''){
@@ -491,7 +503,7 @@ function openBranches(): void {
       aria-label="搜索接口或协议"
       :value="apis.treeFilter"
       autocomplete="off"
-      placeholder="搜索接口或协议"
+      placeholder="定位目录、接口或协议"
       @input="apis.setFilter(($event.target as HTMLInputElement).value)"
     />
     <kbd>/</kbd>

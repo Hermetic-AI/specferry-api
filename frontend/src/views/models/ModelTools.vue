@@ -1,17 +1,15 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { useDataSource, type OnlineObjectVM } from '@/stores/dataSource'
-import { usePlatform } from '@/stores/platform'
 import { onlineActions, writing } from '@/composables/onlineActions'
 import { uuidV4, nextOrderKey } from '@/utils/onlineEdit'
 import type { ChangeItem } from '@/api/types'
 import { modelChanges, dependencies } from './references'
 import FieldEditor from './FieldEditor.vue'
-import SourceScan from './SourceScan.vue'
+import WorkbenchDialog from '@/components/layout/WorkbenchDialog.vue'
 import { inferSchema } from './schema'
 const props = defineProps<{ model?: OnlineObjectVM }>()
-const ds = useDataSource(),
-  platform = usePlatform()
+const ds = useDataSource()
 const mode = ref(''),
   name = ref(''),
   body = ref(''),
@@ -43,11 +41,6 @@ const slots = computed(() => {
   }
   return list
 })
-const references = computed(() =>
-  slots.value.filter((x) =>
-    JSON.stringify(x.schema)?.includes(JSON.stringify('#/components/schemas/' + props.model?.name)),
-  ),
-)
 const affected = computed(() =>
   ds.onlineObjects.value.filter(
     (o) =>
@@ -104,8 +97,9 @@ function start(m: string) {
   index.value = -1
   bind.value = m === '引用模型'
   name.value = ['编辑模型', '引用模型'].includes(m) ? (props.model?.name ?? '') : ''
+  if (m === '复制模型') name.value = (props.model?.name ?? '') + 'Copy'
   body.value =
-    m === '编辑模型'
+    m === '编辑模型' || m === '复制模型'
       ? JSON.stringify(props.model?.raw.schema, null, 2)
       : m === '新建模型'
         ? '{\n  "type": "object",\n  "properties": {}\n}'
@@ -166,39 +160,20 @@ async function save() {
     error.value = String(e)
   }
 }
+function open(tool: string) {
+  if (tool === '重命名') startRename()
+  else if (tool === '删除模型') {
+    if (!affected.value.length) void changeName(true)
+  } else start(tool)
+}
+defineExpose({ open, affected })
 </script>
 <template>
-  <section class="tools">
-    <p v-if="!model">公共模型可以在多个接口之间复用。已有接口的内联结构可从下方提取。</p>
-    <div v-if="platform.can('contract.write')" class="row">
-      <button
-        v-for="m in [
-          '新建模型',
-          '粘贴 JSON',
-          '从接口提取',
-          ...(model ? ['编辑模型', '引用模型'] : []),
-        ]"
-        :key="m"
-        class="btn"
-        :class="{ primary: m === '新建模型' }"
-        @click="start(m)"
-      >
-        {{ m }}
-      </button>
-      <button v-if="model" class="btn" :disabled="writing" @click="startRename">重命名</button>
-      <button
-        v-if="model"
-        class="btn"
-        :disabled="writing || !!affected.length"
-        :title="affected.length ? '请先解除引用' : ''"
-        @click="changeName(true)"
-      >
-        删除模型
-      </button>
-      <RouterLink to="/formats?target=online">导入 OpenAPI</RouterLink>
-      <RouterLink to="/test?canvas=1">接口流程画布</RouterLink>
-    </div>
-    <p v-else>当前项目仅可查看模型</p>
+  <WorkbenchDialog
+    v-if="mode || rename !== null"
+    :title="mode || '重命名模型'"
+    @close="() => { mode = ''; rename = null }"
+  >
     <form v-if="rename !== null && model" @submit.prevent="changeName()">
       <div class="row">
         <input
@@ -214,11 +189,11 @@ async function save() {
         ><button type="button" class="btn" @click="rename = null">取消</button>
       </div>
     </form>
-    <SourceScan v-if="platform.can('contract.write')" :key="ds.onlineContextKey.value" />
     <form v-if="mode" @submit.prevent="save">
-      <strong>{{ mode }}</strong>
+      <label for="model-name">模型名称</label>
       <input
         class="field"
+        id="model-name"
         v-model="name"
         placeholder="模型名，如 TravelApplication"
         :disabled="['编辑模型', '引用模型'].includes(mode)"
@@ -240,6 +215,7 @@ async function save() {
         class="field"
         rows="10"
         v-model="body"
+        aria-label="模型内容"
         :placeholder="
           mode === '粘贴 JSON' ? '粘贴示例，生成结构后请自行确认必填字段' : 'JSON Schema'
         "
@@ -255,34 +231,22 @@ async function save() {
         ><button type="button" class="btn" @click="mode = ''">取消</button>
       </div>
     </form>
-    <p v-if="affected.length">
-      删除前需解除以下引用 · {{ affected.map((o) => o.name).join('、') }}
-    </p>
-    <details v-if="model">
-      <summary>JSON Schema · 请求与响应引用 {{ references.length }} 处</summary>
-      <p v-for="r in references" :key="r.label">{{ r.label }}</p>
-      <pre>{{ JSON.stringify(model.raw.schema, null, 2) }}</pre>
-    </details>
-  </section>
+
+    <p v-if="rename !== null && affected.length">将同步更新 {{ affected.length }} 个引用对象</p>
+  </WorkbenchDialog>
 </template>
 <style scoped>
-.tools,
 form {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 12px;
-  margin: 16px 0;
-  min-width: 0;
 }
 .row {
   flex-wrap: wrap;
 }
-textarea,
-pre {
+textarea {
   font: 13px/1.6 monospace;
   overflow: auto;
   max-height: 360px;
-}
-summary {
-  cursor: pointer;
 }
 </style>

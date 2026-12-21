@@ -6,11 +6,18 @@ import { usePlatform } from '@/stores/platform'
 import { useDataSource } from '@/stores/dataSource'
 import { useSession } from '@/stores/session'
 import { useUi } from '@/stores/ui'
-import { useApis, useOnlineApis } from '@/stores/apis'
-import { groups } from '@/mocks/apis'
+import { useApis } from '@/stores/apis'
+import { projectRequests } from '@/composables/useOnlineWorkbench'
+import { openProjectRequest } from '@/composables/openProjectRequest'
+import { useApiNavigation } from '@/composables/useApiNavigation'
+import { useSiteVersion } from '@/composables/useSiteVersion'
+import ReleaseComparison from './ReleaseComparison.vue'
+import SitePublishPanel from './SitePublishPanel.vue'
+import { groups, type HttpMethod } from '@/mocks/apis'
 import { ApiError, getApiBase, http } from '@/api/http'
 import { documentationPath, makeDocumentation } from '@/utils/apiDocumentation'
-import { downloadBundle, type DocFormat } from '@/utils/docBundle'
+import type { DocFormat } from '@/utils/docBundle'
+import { exportDocuments } from './exportDocuments'
 import DocReader from '@/components/domain/DocReader.vue'
 import MethodBadge from '@/components/domain/MethodBadge.vue'
 import AppIcon from '@/components/icons/AppIcon.vue'
@@ -20,15 +27,19 @@ interface Share {
   title: string
   documentCount: number
   createdAt: string
+  creator: string
+  expiresAt?: string
+  source?: { lineId: string; rev: number; objectIds: string[] }
 }
-const local = useApis(),
-  online = useOnlineApis()
+const local = useApis()
+const { release } = useSiteVersion()
 const ds = useDataSource(),
   platform = usePlatform(),
   session = useSession(),
   ui = useUi()
 const route = useRoute()
 const router = useRouter()
+const nav = useApiNavigation()
 // 桌面端登录后只保留用户刚刚勾选的分享清单，不改变工作台的在线数据源。
 const localSource = () =>
   JSON.stringify([ds.workspaceRoot.value, ds.workspaceActiveCollectionId.value])
@@ -49,12 +60,16 @@ const endpoint = computed(
 )
 const canPublish = computed(
   () =>
-    platform.isOnline && (!team.value || (!!platform.projectId && platform.can('docs.publish'))),
+    platform.isOnline && (!team.value || (!!platform.projectId && platform.can('contract.read') && platform.can('docs.publish'))),
 )
+const canManage = computed(() => team.value && canPublish.value && platform.can('member.manage'))
 const canExport = computed(() =>
   team.value ? platform.can('project.export') : session.can('export'),
 )
 const tab = ref<'select' | 'history' | 'sites'>('select')
+const sitePreview = ref(false)
+const manageAll = ref(false)
+const validDays = ref(0)
 const checked = ref(new Set<string>())
 const term = ref(''),
   folder = ref(''),
@@ -63,12 +78,39 @@ const term = ref(''),
 const onlySelected = ref(false)
 const history = ref<Share[]>([]),
   busy = ref(false),
-  error = ref(''),
-  url = ref('')
+  error = ref('')
+const result = ref<{ id: string; url: string; title: string; range: string[]; version: string; key: string }>()
 const preview = ref<HTMLElement>()
+const snapshot = computed(() => {
+  const source = ds.onlineSnapshot.value
+  return team.value && platform.can('contract.read') && source?.projectId === platform.projectId &&
+    source.lineId === platform.lineId ? source : null
+})
+const version = computed(() =>
+  team.value ? `${project.value} / ${platform.currentLine?.name || platform.lineId} · ${snapshot.value ? 'r' + snapshot.value.rev : '未载入版本'}` :
+    `${project.value} · 本机快照`,
+)
+const online = computed(() => {
+  const objects = snapshot.value ? ds.onlineObjects.value : []
+  const requests = projectRequests(objects)
+  const operations = new Map(objects.map(o => [o.id, o]))
+  for (const item of requests.items) {
+    const operation = item.id && operations.get(item.id)
+    if (operation) item.docEndpoint = { method: operation.method as HttpMethod, path: operation.path }
+  }
+  return requests
+})
+function debug(id: string) {
+  if (pending.value || !session.can('run')) return
+  if (team.value) {
+    if (!openProjectRequest(router, id)) ui.toast('当前协作线已找不到该接口，请刷新后重试')
+    return
+  }
+  nav.openLocal(local.items.findIndex(item => item.id === id))
+}
 const rows = computed(() => {
-  const names = team.value ? online.searchGroups : groups
-  return (team.value ? online : local).items.flatMap((item) => {
+  const names = team.value ? online.value.groups : groups
+  return (team.value ? online.value : local).items.flatMap((item) => {
     if (!item.id || item.scratch) return []
     if (pending.value && !pending.value.ids.includes(item.id)) return []
     return [
@@ -84,7 +126,7 @@ const rows = computed(() => {
 const folders = computed(() => Array.from(new Set(rows.value.map((r) => r.folder))))
 const selected = computed(() => rows.value.filter((r) => checked.value.has(r.id)))
 const visible = computed(() =>
-  (onlySelected.value ? selected.value : rows.value).filter(
+  (onlySelected.value && tab.value === 'select' ? selected.value : rows.value).filter(
     (r) =>
       (!folder.value || r.folder === folder.value || r.folder.startsWith(folder.value + ' / ')) &&
       [r.item.name, r.item.m, r.path, r.folder]
@@ -97,7 +139,8 @@ const all = computed(
   () => !!visible.value.length && visible.value.every((r) => checked.value.has(r.id)),
 )
 const partial = computed(() => !all.value && visible.value.some((r) => checked.value.has(r.id)))
-const current = computed(() => visible.value.find((r) => r.id === active.value) ?? visible.value[0])
+const current = computed(() => visible.value.find((r) => r.id === active.value) ??
+  (active.value && active.value === route.query.focus ? undefined : visible.value[0]))
 const doc = computed(() => current.value && makeDocumentation(current.value.item))
 const context = computed(() =>
   JSON.stringify([
@@ -115,7 +158,9 @@ watch(
     term.value = ''
     active.value = ''
     folder.value = ''
-    url.value = ''
+    result.value = undefined
+    sitePreview.value = manageAll.value = false
+    validDays.value = 0
     error.value = ''
     title.value = (project.value || '项目') + ' · 接口文档'
     onlySelected.value = false
@@ -127,7 +172,11 @@ watch(
 watch(
   () => route.query.focus,
   (id) => {
-    if (typeof id === 'string') active.value = id
+    if (typeof id === 'string') {
+      term.value = folder.value = ''
+      onlySelected.value = false
+      active.value = id
+    }
   },
   { immediate: true },
 )
@@ -156,11 +205,40 @@ function toggleAll() {
     else checked.value.delete(r.id)
 }
 const bundle = () => selected.value.map((r) => makeDocumentation(r.item))
+const documents = computed(bundle)
+const range = computed(() => selected.value.map(r => `${r.item.name} · ${r.item.docEndpoint?.method ?? r.item.m} ${r.path}`))
+const digests = computed(() => new Map(ds.onlineObjects.value.map(o => [o.id, o.digest])))
+const payload = computed(() => ({
+  title: title.value.trim(),
+  documents: documents.value,
+  validDays: validDays.value || undefined,
+  source: snapshot.value ? {
+    lineId: snapshot.value.lineId, rev: snapshot.value.rev, objectIds: selected.value.map(r => r.id),
+    objectDigests: selected.value.map(r => digests.value.get(r.id)),
+  } : undefined,
+}))
+const selectionKey = computed(() => JSON.stringify([selected.value.map(r => r.id), payload.value]))
+const previous = computed(() => result.value && result.value.key !== selectionKey.value)
+const sensitive = computed(() => {
+  const hints = /authorization|cookie|password|passwd|secret|token|密钥|密码|口令|令牌|bearer\s|api[-_ ]?key|\*{8}/i
+  const flagged = documents.value.filter(doc => hints.test(JSON.stringify(doc))).length
+  return [
+    hints.test(title.value) ? '标题含敏感词' : '',
+    flagged ? `${flagged} 个接口含敏感词或遮蔽值` : '',
+    documents.value.some(d => /data:image\//.test(d.description)) ? '图片需人工检查' : '',
+  ].filter(Boolean).join(' · ') || '未检测到常见敏感词'
+})
+const lifetime = computed(() => validDays.value ? `${validDays.value} 天后到期` : '长期有效，直至撤销')
 const format = ref<DocFormat>('html')
 function download() {
   if (!canExport.value || !selected.value.length) return
-  const message = downloadBundle(title.value.trim() || '接口文档', selected.value.map(({item,folder})=>({doc:makeDocumentation(item),directory:folder})), format.value)
-  if (message) ui.toast(message)
+  const key = context.value
+  const selection = selectionKey.value
+  const entries = selected.value.map(({ id, item, folder }) => ({
+    id, operationId: item.operationId, doc: makeDocumentation(item), directory: folder,
+  }))
+  exportDocuments(title.value.trim() || '接口文档', entries, format.value,
+    () => canExport.value && context.value === key && selectionKey.value === selection)
 }
 const base = computed(() => {
   const origin =
@@ -202,6 +280,7 @@ function shareError(e: unknown, documents: ReturnType<typeof bundle>) {
   if (e.status === 413) return '文档过大，请分批分享。'
   if (e.status === 400 || e.status === 422) {
     const field = e.errors[0]?.field ?? ''
+    if (field.startsWith('source')) return '接口来源或版本已变化，请刷新当前协作线后重新选择。'
     const match = /^documents\[(\d+)\]/.exec(field)
     const doc = match && documents[Number(match[1])]
     const subject = doc ? '「' + doc.name + '」' : '文档'
@@ -231,60 +310,77 @@ async function action(fn: () => Promise<void>, documents: ReturnType<typeof bund
 }
 function publish() {
   if (!selected.value.length || !title.value.trim() || !canPublish.value) return
+  if (team.value && !snapshot.value) return
   if (!/^https?:\/\//.test(base.value)) return ui.toast('请先配置文档站点地址')
   if (
     !window.confirm(
-      '生成只读链接后，持有链接的人都能查看这 ' +
-        selected.value.length +
-        ' 个接口的文档。请确认说明和示例中没有私密信息。',
+      [`生成「${payload.value.title}」的只读快照？`, version.value,
+        `持有链接的人均可匿名查看这 ${selected.value.length} 个接口。${lifetime.value}。`,
+        ...range.value.slice(0, 5), range.value.length > 5 ? '完整清单见页面分享范围。' : '',
+        '敏感信息检查 · ' + sensitive.value, '请确认标题、路径、说明、图片和示例可以公开。',
+      ].filter(Boolean).join('\n'),
     )
   )
     return
-  const payload = { title: title.value.trim(), documents: bundle() }
-  error.value = checkShare(payload.documents)
+  const saved = payload.value
+  const identity = { key: selectionKey.value, version: version.value, title: saved.title, range: range.value }
+  error.value = checkShare(saved.documents)
   if (error.value) return
   if (
-    payload.documents.length > 1000 ||
-    new Blob([JSON.stringify(payload)]).size > 16 * 1024 * 1024
+    saved.documents.length > 1000 ||
+    new Blob([JSON.stringify(saved)]).size > 16 * 1024 * 1024
   )
     return ui.toast('最多分享 1000 个接口、16 MB，请分批分享')
   const key = context.value
   void action(async () => {
-    const created = await http.post<{ id: string; token: string }>(endpoint.value, payload)
-    if (key !== context.value) return
+    const created = await http.post<{ id: string; token: string }>(endpoint.value, saved)
+    if (key !== context.value || !canPublish.value) return
     if (!/^[\w-]{43}$/.test(created?.token)) throw Error()
-    url.value = base.value + '/share#' + created.token
-  }, payload.documents)
+    result.value = { ...identity, id: created.id, url: base.value + '/share#' + created.token }
+  }, saved.documents)
 }
 async function copy() {
+  if (!result.value || !canPublish.value) return
   try {
-    await navigator.clipboard.writeText(url.value)
+    await navigator.clipboard.writeText(result.value.url)
     ui.toast('已复制只读链接')
   } catch {
     ui.toast('请选中链接并手动复制')
   }
 }
-function showHistory() {
+function showHistory(allShares = false) {
+  if (allShares && !canManage.value) return
+  manageAll.value = allShares
   tab.value = 'history'
   history.value = []
   const key = context.value
   void action(async () => {
-    const result = await http.get<Share[]>(endpoint.value)
+    const result = await http.get<Share[]>(endpoint.value + (allShares ? '?all=true' : ''))
     if (!Array.isArray(result)) throw Error()
     if (context.value === key) history.value = result
   })
 }
 function revoke(s: Share) {
   if (!window.confirm('撤销「' + s.title + '」？原链接将无法再打开。')) return
+  const key = context.value
   void action(async () => {
-    await http.delete(endpoint.value + '/' + s.id)
-    url.value = ''
+    await http.delete(endpoint.value + '/' + s.id + (manageAll.value ? '?all=true' : ''))
+    if (key !== context.value) return
+    if (result.value?.id === s.id) result.value = undefined
     history.value = history.value.filter((r) => r.id !== s.id)
   })
 }
+watch([canPublish, canManage], ([publish, manage]) => {
+  if (!publish || (manageAll.value && !manage)) {
+    result.value = undefined
+    history.value = []
+    manageAll.value = false
+    if (tab.value === 'history') tab.value = 'select'
+  }
+})
 </script>
 <template>
-  <div class="manager" :class="{ site: tab === 'sites' }">
+  <div class="manager" :class="{ site: tab === 'sites' && !sitePreview }">
     <header class="bar">
       <h1>文档管理</h1>
       <button
@@ -301,11 +397,13 @@ function revoke(s: Share) {
       <button
         v-if="canPublish"
         :disabled="busy"
-        :class="{ chosen: tab === 'history' }"
-        @click="showHistory"
+        :class="{ chosen: tab === 'history' && !manageAll }"
+        @click="showHistory()"
       >
         我的分享
       </button>
+      <button v-if="canManage" :disabled="busy" :class="{ chosen: tab === 'history' && manageAll }"
+        @click="showHistory(true)">项目分享</button>
       <button
         v-if="!pending"
         class="siteButton"
@@ -313,6 +411,7 @@ function revoke(s: Share) {
         @click="
           () => {
             tab = 'sites'
+            sitePreview = false
             error = ''
           }
         "
@@ -325,7 +424,22 @@ function revoke(s: Share) {
       <button class="link" :disabled="busy" @click="finishPending">返回在线项目</button>
     </div>
     <p v-if="error" role="alert" class="warning">{{ error }}</p>
-    <template v-if="tab === 'select'">
+    <div v-if="tab === 'sites' && team" class="member">
+      <div class="bar">
+        <h2>成员站</h2>
+        <button class="btn" :class="{primary: !sitePreview}" @click="sitePreview = false">发布记录</button>
+        <button class="btn" :class="{primary: sitePreview}" @click="sitePreview = true">待发布预览</button>
+        <span class="grow"></span>
+        <span v-if="release">成员站在用 r{{ release.rev }} · {{ platform.lines.find(l => l.lineId === release?.lineId)?.name || release.lineId }}</span>
+        <span v-else>成员站尚未核对</span>
+        <span v-if="platform.currentLine">协作线最新 r{{ platform.currentLine.rev }}</span>
+      </div>
+      <p class="sub">{{ version }} · 发布整条协作线，仅授权成员可读，与对外快照的勾选范围无关。</p>
+      <ReleaseComparison v-if="!sitePreview" />
+      <SitePublishPanel v-show="!sitePreview" />
+    </div>
+    <template v-if="tab === 'select' || (tab === 'sites' && team && sitePreview)">
+      <template v-if="tab === 'select'">
       <div class="actions">
         <input
           class="field"
@@ -376,25 +490,46 @@ function revoke(s: Share) {
           platform.isOnline ? '当前账号没有发布权限' : '勾选接口后可登录分享'
         }}</small>
       </div>
-      <div class="shareResult" v-if="url">
+      <div v-if="canPublish && selected.length" class="shareCheck">
         <div class="bar">
-          <b>已生成只读链接</b
+          <b>对外快照</b><span>{{ version }}</span>
+          <span>持有链接即可匿名查看</span>
+          <select v-model="validDays" class="field" aria-label="分享有效期">
+            <option :value="0">长期有效，直至撤销</option>
+            <option :value="7">7 天后到期</option>
+            <option :value="30">30 天后到期</option>
+          </select>
+        </div>
+        <details>
+          <summary>分享范围 · {{ title.trim() || '请填写标题' }} · {{ selected.length }} 个接口 · {{ range[0] }}{{ selected.length > 1 ? ' 等' : '' }}</summary>
+          <ol><li v-for="(row, i) in selected" :key="row.id">{{ range[i] }} · {{ row.id }}</li></ol>
+        </details>
+        <small>敏感信息检查 · {{ sensitive }}。已过滤调试值和请求头示例，请复核标题、说明、图片及示例。</small>
+      </div>
+      <div class="shareResult" v-if="result && canPublish">
+        <div class="bar">
+          <b>{{ previous ? '上一份分享 · 链接未更新' : '已生成只读链接' }}</b
           ><input
             readonly
-            aria-label="只读链接"
+            :aria-label="previous ? '上一份分享链接' : '只读链接'"
             class="field"
-            :value="url"
+            :value="result.url"
             @focus="($event.target as HTMLInputElement).select()"
           />
-          <button class="btn" @click="copy">复制链接</button
-          ><button class="link" @click="url = ''">关闭</button>
+          <button class="btn" @click="copy">{{ previous ? '复制上一份链接' : '复制链接' }}</button
+          ><button class="link" @click="result = undefined">关闭</button>
         </div>
+        <details>
+          <summary>{{ result.title }} · {{ result.version }} · {{ result.range.length }} 个接口 · {{ result.range[0] }}</summary>
+          <ol><li v-for="(row, i) in result.range" :key="i">{{ row }}</li></ol>
+        </details>
         <small
           >请现在复制，关闭后只能在「我的分享」中撤销。{{
             localhost ? '当前为本机地址，其他设备访问需要可达的工作台网址。' : ''
           }}</small
         >
       </div>
+      </template>
       <div class="split">
         <aside>
           <div class="controls">
@@ -408,7 +543,7 @@ function revoke(s: Share) {
               placeholder="搜索名称、路径或目录"
               aria-label="搜索待分享接口"
             />
-            <div class="bar">
+            <div v-if="tab === 'select'" class="bar">
               <label
                 ><input
                   type="checkbox"
@@ -426,6 +561,7 @@ function revoke(s: Share) {
           <div class="items">
             <div v-for="r in visible" :key="r.id" class="pick" :class="{ active: r === current }">
               <input
+                v-if="tab === 'select'"
                 type="checkbox"
                 :aria-label="'选择 ' + r.item.name"
                 v-model="checked"
@@ -442,26 +578,37 @@ function revoke(s: Share) {
               </button>
             </div>
             <div class="empty" v-if="!visible.length">
-              {{ ds.onlineLoading.value && team ? '正在加载接口…' : '没有匹配的接口' }}
+              {{ team && ds.onlineError.value || (ds.onlineLoading.value && team ? '正在加载接口…' : '没有匹配的接口') }}
             </div>
           </div>
         </aside>
         <section class="preview" ref="preview">
           <div class="caption" v-if="current">
-            <b>对外预览</b
-            ><span>{{ checked.has(current.id) ? '已选入文档' : '仅预览，尚未选入' }}</span>
+            <b>{{ tab === 'select' ? '对外预览' : '待发布接口' }} · {{ version }}</b>
+            <span v-if="tab === 'select'">{{ checked.has(current.id) ? '已选入文档' : '仅预览，尚未选入' }}</span>
+            <button v-if="!pending && session.can('run')" class="link"
+              @click="debug(current.id)">去调试</button>
           </div>
           <DocReader v-if="doc" :doc="doc" />
-          <div v-else class="empty">选择接口查看文档</div>
+          <div v-else class="empty">{{ active && active === route.query.focus ? '在当前范围找不到指定接口' : '选择接口查看文档' }}</div>
         </section>
       </div>
     </template>
     <section v-else-if="tab === 'history'" class="history">
-      <p>每条链接仅包含生成时选中的文档。撤销后，对方将无法再通过链接查看。</p>
+      <p>{{ manageAll ? '项目管理员可撤销本项目内所有人的分享。' : '这里只列出你创建的分享。' }}
+        每条链接仅包含生成时选中的文档。撤销后无法再次打开。
+        <template v-if="team">项目归档或创建者的发布、读取权限收回时暂停访问。恢复后，未到期且未撤销的链接重新可读。</template>
+      </p>
       <div v-for="s in history" :key="s.id" class="entry bar">
         <div class="grow">
           <h3>{{ s.title }}</h3>
-          <small>{{ s.documentCount }} 个接口 · {{ new Date(s.createdAt).toLocaleString() }}</small>
+          <small>{{ s.documentCount }} 个接口 · {{ s.creator }} · {{ new Date(s.createdAt).toLocaleString() }} ·
+            {{ s.expiresAt ? new Date(s.expiresAt).toLocaleString() + ' 到期' : '长期有效' }}</small>
+          <details v-if="s.source">
+            <summary>{{ platform.lines.find(l => l.lineId === s.source?.lineId)?.name || s.source.lineId }} · r{{ s.source.rev }}</summary>
+            <ol><li v-for="id in s.source.objectIds" :key="id">{{ id }}</li></ol>
+          </details>
+          <small v-else>{{ team ? ' · 旧快照，未记录版本' : ' · 本机快照' }}</small>
         </div>
         <button class="btn" :disabled="busy" @click="revoke(s)">撤销分享</button>
       </div>
@@ -469,7 +616,7 @@ function revoke(s: Share) {
         {{ busy ? '正在加载…' : '还没有分享记录' }}
       </div>
     </section>
-    <SiteManager v-else />
+    <SiteManager v-else-if="!team" />
   </div>
 </template>
 <style scoped>
@@ -487,6 +634,18 @@ function revoke(s: Share) {
 .manager.site {
   overflow: auto;
 }
+.member, .shareCheck {
+  padding: 12px 24px;
+  border-bottom: 1px solid var(--line);
+}
+.member h2 { font-size: 16px; margin: 0; }
+.member > .bar, .shareCheck .bar, .caption { flex-wrap: wrap; }
+.shareCheck .field { width: auto; }
+.member .sub, .shareCheck, details { font-size: 13px; }
+details { overflow-wrap: anywhere; margin-top: 5px; }
+summary { cursor: pointer; }
+ol { max-height: 130px; overflow: auto; }
+.shareCheck, .shareResult { max-height: 24vh; overflow: auto; }
 .bar,
 .actions,
 .pick,

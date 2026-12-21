@@ -24,6 +24,7 @@ export interface ScenarioStep {
 }
 
 export interface Scenario {
+  direction?: 'vertical' | 'horizontal'
   id: string
   name: string
   steps: ScenarioStep[]
@@ -70,6 +71,7 @@ export function normalizeScenario(raw: unknown): Scenario | null {
   return {
     id: typeof o.id === 'string' && o.id ? o.id : newId('sc'),
     name: o.name,
+    direction: o.direction === 'horizontal' ? 'horizontal' : 'vertical',
     steps: Array.isArray(o.steps)
       ? o.steps.map(normalizeStep).filter((s): s is ScenarioStep => !!s)
       : [],

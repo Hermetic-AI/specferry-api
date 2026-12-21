@@ -12,7 +12,7 @@ async function checkLayout(page: Page, selector: string) {
     )
     for (const [index, node] of controls.entries()) {
       const a = node.getBoundingClientRect()
-      const parent = node.closest('.req, .settingRow, .page')!.getBoundingClientRect()
+      const parent = node.closest('.req, .settingRow, .page, .benchPanel')!.getBoundingClientRect()
       if (
         !a.width ||
         a.left < parent.left - 1 ||
@@ -88,6 +88,7 @@ test('窄屏参数、模型编辑、分区导航和测试范围', async ({ page 
   await page.locator('.paramSummary button').first().click()
   await expect(page.getByPlaceholder('参数名', { exact: true }).first()).toBeVisible()
   await page.goto('/models')
+  await page.getByTitle('编辑模型').click()
   await page.locator('.fieldSummary button').first().click()
   const row = page.locator('.modelFields .editing')
   const text = row.locator('input[type=text]')

@@ -20,6 +20,7 @@ const props = defineProps<{
   truncated?: boolean
   /** F14：完整下载状态 */
   downloadState?: { status: string; message?: string }
+  downloadBlockReason?: string
 }>()
 
 const emit = defineEmits<{ download: [] }>()
@@ -215,14 +216,14 @@ onMounted(() => {
 
     <div v-if="truncated" class="dlbar">
       <AppIcon name="download" :size="13" />
-      <span>响应流已超过预览上限并截断：仅保留预览内容，完整字节不会写入响应快照 / 历史</span>
+      <span>响应流已截断，下载响应预览只保存已收到的部分。{{ downloadBlockReason }}</span>
       <button
         type="button"
         class="dlbtn"
-        :disabled="downloadState?.status === 'running'"
+        :disabled="!!downloadBlockReason || downloadState?.status === 'running'"
         @click="emit('download')"
       >
-        {{ downloadState?.status === 'running' ? '完整下载中…' : '完整下载' }}
+        {{ downloadState?.status === 'running' ? '重新请求中…' : '重新请求完整内容' }}
       </button>
       <span v-if="downloadState?.message" class="dlmsg" :class="{ err: downloadState?.status === 'error' }">
         {{ downloadState.message }}

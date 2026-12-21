@@ -231,6 +231,7 @@ export async function execSse(req: ExecRequest, hooks: ExecHooks = {}): Promise<
       body,
       signal: ctrl.signal,
       credentials: 'omit',
+      redirect: req.followRedirects === false ? 'manual' : 'follow',
     })
     const proxyErr = await proxyErrorMessage(res)
     if (proxyErr) throw new ProxyError(proxyErr)

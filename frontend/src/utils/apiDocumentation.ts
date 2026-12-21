@@ -207,8 +207,16 @@ export function shapeFromExample(source: string) {
 }
 
 function fromRequest(item: ApiItem): DocSection[] {
+  // 请求中同名 Query 可以多次出现，文档只声明一个字段。
+  const seenQuery = new Set<string>()
   const parameters = [...item.params, ...item.headers]
-    .filter((r) => r[0] && !r[4])
+    .filter(([name, , where, , off]) => {
+      if (!name || off) return false
+      if (where !== 'Query') return true
+      if (seenQuery.has(name)) return false
+      seenQuery.add(name)
+      return true
+    })
     .map(([name, , where, description]) => ({ name, in: where.toLowerCase(), description }))
   const sections = operationSections({}, {}, parameters)
   const { fields } = schemaReader({})

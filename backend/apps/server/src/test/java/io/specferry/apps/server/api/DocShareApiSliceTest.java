@@ -61,8 +61,10 @@ class DocShareApiSliceTest {
         org.mockito.Mockito.verify(jdbc).update(org.mockito.ArgumentMatchers.anyString(),
                 org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(),
                 org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any(),
-                org.mockito.ArgumentMatchers.any(), saved.capture());
-        when(jdbc.queryForList(org.mockito.ArgumentMatchers.anyString(), org.mockito.ArgumentMatchers.eq(byte[].class),
+                org.mockito.ArgumentMatchers.any(), saved.capture(),
+                org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.any());
+        when(jdbc.query(org.mockito.ArgumentMatchers.anyString(),
+                org.mockito.ArgumentMatchers.<org.springframework.jdbc.core.RowMapper<byte[]>>any(),
                 org.mockito.ArgumentMatchers.any(byte[].class))).thenReturn(List.of(saved.getValue()));
         mvc.perform(get(DocShareController.PUBLIC_SHARE, TOKEN)).andExpect(status().isOk())
                 .andExpect(org.springframework.test.web.servlet.result.MockMvcResultMatchers
@@ -87,6 +89,28 @@ class DocShareApiSliceTest {
                 .andExpect(status().isForbidden());
         mvc.perform(delete(LOCAL + "/" + TOKEN).with(user("user"))).andExpect(status().isForbidden());
         verifyNoInteractions(jdbc, guard);
+    }
+
+    @Test
+    void nonAdminCannotListOrRevokeOtherPublishersShares() throws Exception {
+        ObjectId project = ObjectId.newId();
+        doThrow(new AccessDeniedException("无管理权限")).when(guard).authorize(project, actor, Action.MEMBER_MANAGE);
+        mvc.perform(get(DocShareController.PROJECT_SHARES, project.value()).param("all", "true")
+                .with(user("user"))).andExpect(status().isForbidden());
+        mvc.perform(delete(DocShareController.PROJECT_SHARES + "/" + ObjectId.newId().value(), project.value())
+                .param("all", "true").with(user("user")).with(csrf())).andExpect(status().isForbidden());
+        verifyNoInteractions(jdbc);
+    }
+
+    @Test
+    void acceptsBoundedExpiryAndRejectsLocalSourceClaims() throws Exception {
+        for (String options : List.of("\"validDays\":-1", "\"validDays\":400",
+                "\"source\":{\"lineId\":\"main\",\"rev\":1,\"objectIds\":[\"a\"]}")) {
+            mvc.perform(post(LOCAL).with(user("user")).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+                    .content("{" + options + "," + VALID.substring(1))).andExpect(status().isUnprocessableEntity());
+        }
+        mvc.perform(post(LOCAL).with(user("user")).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+                .content("{\"validDays\":7," + VALID.substring(1))).andExpect(status().isCreated());
     }
 
     @Test

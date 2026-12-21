@@ -1,3 +1,4 @@
+import { getApiBase } from '@/api/http'
 import { folderPath } from './onlineActions'
 import { inject, ref, watch } from 'vue'
 import { useApis, useOnlineApis } from '@/stores/apis'
@@ -6,6 +7,7 @@ import { parseOpenApiDocument } from '@/formats/openapi'
 import { normalizeCollectionConfig } from '@/utils/collectionConfig'
 import { asObject } from '@/utils/onlineEdit'
 import { syncFieldDescriptions } from '@/utils/apiDocumentation'
+import { readBindings, schemaIndex } from '@/views/models/projectBindings'
 import { createApi, specialTabs, type HttpMethod, type ApiItem } from '@/mocks/apis'
 
 export const onlineEditor = Symbol('online-editor')
@@ -16,9 +18,8 @@ export function useEditorApis() {
 // 按服务端父子关系还原目录。没有标签的请求放在根层。
 export function projectRequests(objects: OnlineObjectVM[]) {
   const folders = new Map(objects.filter((o) => o.kind === 'folder').map((o) => [o.id, o]))
-  const schemas = Object.fromEntries(
-    objects.filter((o) => o.kind === 'schema').map((o) => [o.name, o.raw.schema]),
-  )
+  const index = schemaIndex(objects)
+  const schemas = Object.fromEntries([...index].flatMap(([name, o]) => o ? [[name, o.raw.schema]] : []))
   const groups: string[] = []
   const items: ApiItem[] = []
   const empty: string[] = []
@@ -64,7 +65,8 @@ export function projectRequests(objects: OnlineObjectVM[]) {
       ),
     )
     const docEndpoint = { method: request.m, path: o.path }
-    const item = { ...request, ...location(o), id: o.id, fieldDescriptions, docEndpoint }
+    const item = { ...request, ...location(o), id: o.id, fieldDescriptions, docEndpoint,
+      modelRefs: readBindings(contract, index) }
     syncFieldDescriptions(item)
     items.push(item)
   }
@@ -92,16 +94,34 @@ export function useOnlineWorkbench() {
   const groups = ref<string[]>([])
   let context = ''
   let root = ''
+  // 仅在当前会话保留已编辑的试调值，不写入项目定义或浏览器存储。
+  const sessions = new Map<string, {
+    items: (Pick<ApiItem, 'id'> & Partial<ApiItem>)[]; opened: number[]; current: number; stars: number[]
+    definitions: Map<string,string>; generatedBodies: Map<string,string>
+  }>()
   let definitions = new Map<string, string>()
+  let generatedBodies = new Map<string, string>()
   watch(
     [ds.mode, ds.onlineSnapshot, ds.onlineContextKey],
     ([mode, snapshot, key]) => {
       const active = mode === 'online' && snapshot && key
-      const next = active ? key : ''
+      const next = active ? JSON.stringify([getApiBase(), key]) : ''
       const hash = active ? snapshot.rootHash : ''
       if (next === context && hash === root) return
       const same = next !== '' && context === next
-      const previous = same ? online.items : []
+      if (!same && context) {
+        const ids = new Set(online.opened)
+        const items = online.items.map((item,i) => item.dirty || ids.has(i) ? item : { id: item.id })
+        sessions.set(context, {items, opened:online.opened, current:online.current, stars:[...online.stars],
+          definitions, generatedBodies})
+      }
+      const prior = same ? undefined : sessions.get(next)
+      if (prior) {
+        definitions = prior.definitions
+        generatedBodies = prior.generatedBodies
+        sessions.delete(next)
+      }
+      const previous = same ? online.items : prior?.items ?? []
       const { groups: names, items, empty } = projectRequests(active ? ds.onlineObjects.value : [])
       // 目录与其他接口更新时保留当前试调值，跨项目或接口定义变更时重新加载。
       const nextDefinitions = new Map(
@@ -110,29 +130,32 @@ export function useOnlineWorkbench() {
           .map((o) => [o.id, JSON.stringify(o.raw.contract)]),
       )
       const priorItems = new Map(previous.map((x) => [x.id, x]))
+      const nextBodies = new Map(items.map(item => [item.id!, item.body]))
       for (const item of items) {
         const old = priorItems.get(item.id)
-        if (old && item.id && definitions.get(item.id) === nextDefinitions.get(item.id)) {
-          const { name, g, folder, description, docSections, fieldDescriptions } = item
-          Object.assign(item, old, { name, g, folder, description, docSections, fieldDescriptions })
+        if (old?.url && item.id && definitions.get(item.id) === nextDefinitions.get(item.id)) {
+          const { name, g, folder, description, docSections, fieldDescriptions, modelRefs } = item
+          const body = old.body === generatedBodies.get(item.id) ? item.body : old.body
+          Object.assign(item, old, { name, g, folder, description, docSections, fieldDescriptions, modelRefs, body })
           syncFieldDescriptions(item)
         }
       }
       definitions = nextDefinitions
+      generatedBodies = nextBodies
       const index = new Map(items.map((x, i) => [x.id, i]))
       const remap = (indices: number[]) =>
         indices.map((i) => index.get(previous[i]?.id)).filter((i): i is number => i !== undefined)
-      const current = remap([online.current])[0] ?? 0
+      const current = remap([prior?.current ?? online.current])[0] ?? 0
       online.leave()
       online.restoreSnapshot({
         items,
         current,
-        opened: remap(online.opened),
-        stars: remap([...online.stars]),
+        opened: remap(prior?.opened ?? online.opened),
+        stars: remap(prior?.stars ?? [...online.stars]),
         closed: [],
         history: same ? online.historyList : [],
         collection: normalizeCollectionConfig(undefined),
-      })
+      }, false, same)
       Object.assign(online.collection, { folders: empty })
       if (!same) online.resetFilters()
       if (items.length) online.jump(current)

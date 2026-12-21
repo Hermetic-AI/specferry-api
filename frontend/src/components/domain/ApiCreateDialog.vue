@@ -9,6 +9,9 @@
  * gRPC 分字段（主机 / 端口 / TLS / 服务定义）拼出 grpc:// 或 grpcs:// 目标地址，
  * 不再与 HTTP 环境基址 {{baseUrl}} 拼接；桌面专属协议在网页端主按钮为「保存定义」。
  */
+import { debugAddress } from '@/utils/debugAddress'
+import { useDataSource } from '@/stores/dataSource'
+import { usePlatform } from '@/stores/platform'
 import { computed, ref, watch } from 'vue'
 import AppIcon from '@/components/icons/AppIcon.vue'
 import MethodBadge from '@/components/domain/MethodBadge.vue'
@@ -52,7 +55,8 @@ const props = defineProps<{
   startCurl?: boolean
   canName?: boolean
   initial?: InitialForm
-  onSubmit: (p: CreatePayload) => void
+  onReload?: () => Promise<string | undefined>
+  onSubmit: (p: CreatePayload) => void | Promise<boolean | void>
 }>()
 
 const apis = useApis()
@@ -210,12 +214,38 @@ const impPick = ref(0)
 const impWarnings = ref<string[]>([])
 const impError = ref('')
 const dragOver = ref(false)
+const source = useDataSource()
+const platform = usePlatform()
+const context = computed(() => JSON.stringify([source.mode.value, source.workspaceRoot.value,
+  source.workspaceActiveCollectionId.value, platform.user?.userId, platform.projectId, platform.lineId]))
+const initialContext = context.value
+const changedContext = computed(() => initialContext !== context.value)
+let generation = 0
+const reading = ref(false)
+const split = computed(() => kind.value === 'HTTP' ? debugAddress(endpoint.value) : undefined)
+const preview = computed(() => {
+  const url = split.value ?? debugAddress(importedApi.value?.url ?? '')
+  if (!url) return undefined
+  const query = [...url.query, ...(importedApi.value?.params ?? []).filter(row => row[2] === 'Query')]
+  return { ...url, path: split.value?.path || endpoint.value, names: query.map(r => r[0]).join('、') }
+})
 const impFormat = ref<'auto' | 'curl' | 'postman' | 'har' | 'openapi'>(props.onlineFolders ? 'curl' : 'auto')
 
 /** 当前选中待应用的解析结果 */
 const impPreview = computed(() => impResults.value[impPick.value] ?? null)
 
 /** 实时格式识别（徽标展示；未识别时解析按 cURL 兜底尝试） */
+function invalidate() {
+  generation++
+  reading.value = false
+  if (impResults.value.length || importedApi.value) impError.value = '输入已修改，请重新解析'
+  impResults.value = []
+  impPick.value = 0
+  impWarnings.value = []
+  importedApi.value = null
+}
+watch([impText, impFormat, context], invalidate, { flush: 'sync' })
+
 const detected = computed(() => autoDetect(impText.value.trim()))
 
 /** 自动识别文本格式 */
@@ -241,6 +271,8 @@ function autoDetect(text: string): string {
 
 /** 解析导入文本 → 结果列表 + 警告 + 行内错误（不再只吃第一个请求） */
 function doParse(): void {
+  if (changedContext.value || reading.value) return
+  generation++
   impResults.value = []
   impPick.value = 0
   impWarnings.value = []
@@ -251,6 +283,10 @@ function doParse(): void {
     return
   }
 
+  if (props.onlineFolders && !looksLikeCurl(text)) {
+    impError.value = '这里仅支持 cURL 命令，请检查文件内容'
+    return
+  }
   let fmt = impFormat.value
   if (fmt === 'auto') {
     const d = detected.value
@@ -293,15 +329,24 @@ function doParse(): void {
 
 /** 读取导入文件（选文件与拖拽共用）：读取后自动解析，少一次点击 */
 async function readImpFile(file: File): Promise<void> {
+  invalidate()
+  impText.value = ''
+  const ticket = generation
+  reading.value = true
   try {
     if (file.size > 20_000_000) throw new Error('文件超过 20 MB')
-    impText.value = await file.text()
+    const text = await file.text()
+    if (ticket !== generation) return
+    reading.value = false
+    impText.value = text
     impResults.value = []
     impPick.value = 0
     impWarnings.value = []
     impError.value = ''
     doParse()
   } catch (err) {
+    if (ticket !== generation) return
+    reading.value = false
     impError.value = '读取失败：' + (err instanceof Error ? err.message : '未知错误')
   }
 }
@@ -311,8 +356,8 @@ async function onImpFile(e: Event): Promise<void> {
   const input = e.target as HTMLInputElement
   const file = input.files?.[0]
   if (!file) return
-  await readImpFile(file)
   input.value = ''
+  await readImpFile(file)
 }
 
 /** 拖拽文件到导入区（取第一个文件） */
@@ -329,6 +374,7 @@ function onDragover(e: DragEvent): void {
 
 /** 清空导入内容（保留面板打开） */
 function clearImport(): void {
+  invalidate()
   impText.value = ''
   impResults.value = []
   impPick.value = 0
@@ -338,6 +384,7 @@ function clearImport(): void {
 
 /** 取消导入面板（返回表单；粘贴内容与解析结果保留，便于再次进入） */
 function cancelImport(): void {
+  if (reading.value) invalidate()
   showImport.value = false
   impError.value = ''
 }
@@ -345,7 +392,7 @@ function cancelImport(): void {
 /** 全部导入：解析结果直接并入集合（HAR / Postman / OpenAPI / 多条 cURL） */
 function importAll(): void {
   const list = impResults.value
-  if (!list.length) return
+  if (!list.length || changedContext.value || props.onlineFolders) return
   const n = apis.importItems(list, 'merge')
   ui.closeModal()
   ui.toast(`已导入 ${n} 个接口 · 已存入本地`)
@@ -354,13 +401,17 @@ function importAll(): void {
 /** 把选中的解析结果应用到表单（填 name/endpoint/verb/auth + 保存 importedApi） */
 function applyImport(): void {
   const api = impPreview.value
-  if (!api) return
+  if (!api || changedContext.value || reading.value) return
   // kind 切到 HTTP（curl/har/postman/openapi 都只产出 HTTP）
   kind.value = 'HTTP'
   picked.value = true
   // 填字段
   verb.value = (methods.includes(api.m) ? api.m : 'GET') as HttpMethod
   const path = api.url.split(/[?#]/)[0]!.replace(/^https?:\/\/[^/]+/i, '').replace(/^\{\{baseUrl\}\}/, '') || '/'
+  if (/^https?:/i.test(api.url) && !debugAddress(api.url)) {
+    impError.value = '请使用有效地址，用户名和密码请改在认证中填写'
+    return
+  }
   endpoint.value = props.onlineFolders ? path : api.url
   name.value = props.onlineFolders ? verb.value + ' ' + path : api.name || `${verb.value} ${api.url}`.slice(0, 40)
   auth.value = api.auth || '无需认证'
@@ -383,7 +434,7 @@ function applyImport(): void {
   // 关闭导入面板，回到编辑态
   showImport.value = false
   impError.value = ''
-  ui.toast(`已应用：${api.m} ${api.name || api.url}`)
+  ui.toast('已应用到表单，请核对请求地址')
 }
 
 /* ---------------- 校验与提交 ---------------- */
@@ -427,10 +478,37 @@ function buildConfig(): ProtoConfig {
 }
 
 /** 校验并提交 */
-function submit(): void {
+const submitting = ref(false)
+const review = ref('')
+const canRetry = ref(false)
+async function recheck() {
+  if (!props.onReload || submitting.value || changedContext.value) return
+  submitting.value = true
+  try {
+    review.value = await props.onReload() ?? ''
+    warning.value = review.value ? '请核对当前项目版本和表单。' : '无法重新读取。请检查网络、权限或接口是否仍存在。'
+  } finally {
+    submitting.value = false
+  }
+}
+async function submit() {
+  if (submitting.value || review.value) return
+  canRetry.value = false
   warning.value = ''
   if (!(props.onlineFolders && !props.canName) && !name.value.trim()) return error('dlgName', '请填写名称')
+  if (changedContext.value || reading.value) return
   let address = endpoint.value.trim()
+  let imported = importedApi.value ?? undefined
+  if (split.value && !props.editing) {
+    const { path, endpoint: url, query } = split.value
+    address = props.onlineFolders ? path : url
+    imported = { ...imported, url, params: [...query, ...(imported?.params ?? [])] }
+  } else if (props.onlineFolders && split.value) {
+    address = split.value.path
+  } else if (imported && props.onlineFolders) {
+    const url = debugAddress(imported.url ?? '')
+    imported = { ...imported, url: (url?.origin ?? '{{baseUrl}}') + address.replace(/^\{\{baseUrl\}\}/, '') }
+  } else if (imported) imported = { ...imported, url: address }
   if (props.onlineFolders && kind.value === 'HTTP') {
     if (!/^(?:\{\{baseUrl\}\})?\/(?!\/)[^?#\s]*$/.test(address))
       return error('dlgEndpoint','请填写接口路径，例如 /orders/{id}。域名和查询值在调试时填写。')
@@ -490,16 +568,25 @@ function submit(): void {
 
   if (props.onlineFolders && kind.value !== 'HTTP' && /[?#]/.test(address))
     return error('dlgEndpoint', '请移除地址中的查询参数和片段，避免将私人信息保存到项目')
-  props.onSubmit({
-    kind: kind.value,
-    name: name.value.trim(),
-    endpoint: address,
-    verb: kind.value === 'HTTP' ? verb.value : (kind.value as HttpMethod),
-    group: group.value,
-    auth: std.value ? '无需认证' : auth.value,
-    config: buildConfig(),
-    imported: importedApi.value ?? undefined,
-  })
+  submitting.value = true
+  try {
+    const ok = await props.onSubmit({
+      kind: kind.value,
+      name: name.value.trim(),
+      endpoint: address,
+      verb: kind.value === 'HTTP' ? verb.value : (kind.value as HttpMethod),
+      group: group.value,
+      auth: std.value ? '无需认证' : auth.value,
+      config: buildConfig(),
+      imported,
+    })
+    if (ok === false && !changedContext.value) {
+      canRetry.value = true
+      warning.value = (ui.message || '保存未完成') + '。表单已保留，请核对后重试。'
+    }
+  } finally {
+    submitting.value = false
+  }
 }
 </script>
 
@@ -537,6 +624,7 @@ function submit(): void {
   </div>
 
   <!-- 导入面板（选择屏 / 表单屏均可进入） -->
+  <p v-if="changedContext" class="warning" role="alert">项目或分支已切换，请返回原项目或重新打开导入。</p>
   <div v-if="showImport" class="importPanel">
     <div class="importHead">
       <div class="row" style="gap: 8px">
@@ -568,13 +656,13 @@ function submit(): void {
         <input
           type="file"
           style="display: none"
-          accept=".json,.yaml,.yml,.har,.txt,.sh"
+          :accept="onlineFolders ? '.txt,.sh,.curl' : '.json,.yaml,.yml,.har,.txt,.sh,.curl'"
           @change="onImpFile"
         />
       </label>
       <button v-if="impText" type="button" class="btn tiny" @click="clearImport">清空</button>
       <span class="grow"></span>
-      <button class="btn tiny primary" type="button" @click="doParse">
+      <button class="btn tiny primary" type="button" :disabled="reading || changedContext" @click="doParse">
         <AppIcon name="zap" :size="12" />解析
       </button>
     </div>
@@ -584,7 +672,7 @@ function submit(): void {
       :class="{ over: dragOver }"
       @dragover="onDragover"
       @dragleave="dragOver = false"
-      @drop="onDrop"
+      @drop.prevent="onDrop"
     >
       <textarea
         v-model="impText"
@@ -595,7 +683,7 @@ function submit(): void {
       ></textarea>
     </div>
     <p class="dropHint">
-      <AppIcon name="download" :size="12" />也可把 Postman / HAR / OpenAPI 文件拖进上方虚线框，读取后自动解析
+      <AppIcon name="download" :size="12" />{{ reading ? '正在读取文件…' : onlineFolders ? '可拖入 cURL 文本文件，读取后自动解析' : '可拖入 cURL、Postman、HAR 或 OpenAPI 文件，读取后自动解析' }}
     </p>
 
     <div v-if="impError" class="importError" role="alert">
@@ -843,6 +931,14 @@ function submit(): void {
       <input id="dlgEndpoint" v-model="endpoint" class="field" :placeholder="onlineFolders && kind === 'HTTP' ? '/orders/{id}' : endpointHint"  />
     </label>
 
+    <div v-if="preview" class="addressPreview" role="status">
+      <strong>路径</strong><code>{{ preview.path }}</code>
+      <strong>域名</strong><code>{{ preview.origin }}</code>
+      <strong>Query</strong><code>{{ preview.names || '无' }}</code>
+      <small v-if="onlineFolders">{{ editing ? '仅保存定义，地址与参数值留在当前调试中。' : '项目保存路径及参数名。域名、参数值和凭据仅用于本次调试，不修改环境。' }}</small>
+      <small v-else>完整请求保存在本机集合，不修改环境。</small>
+    </div>
+
     <div :class="{pairs:!onlineFolders}">
       <label v-if="!onlineFolders">
         认证方式
@@ -883,7 +979,14 @@ function submit(): void {
       </div>
     </template>
 
-    <p v-if="warning" class="warning" role="alert">{{ warning }}</p>
+    <p v-if="warning" class="warning" role="alert">
+      {{ warning }}
+      <template v-if="review">
+        {{ review }}
+        <button type="button" class="link" @click="review = ''; warning = ''">已核对，继续编辑</button>
+      </template>
+      <button v-else-if="canRetry && onReload" type="button" class="link" :disabled="submitting || changedContext" @click="recheck">重新读取项目</button>
+    </p>
   </div>
 
   <!-- 底部按钮区：选择屏只有「取消」（导入入口在选择屏内）；表单屏保留导入入口 -->
@@ -892,20 +995,23 @@ function submit(): void {
       v-if="picked && !showImport && !editing && (!onlineFolders || kind === 'HTTP')"
       type="button"
       class="btn"
-      title="从 cURL / HAR / Postman / OpenAPI 导入"
+      :title="onlineFolders ? '导入 cURL' : '从 cURL / HAR / Postman / OpenAPI 导入'"
       @click="showImport = true"
     >
       <AppIcon name="upload" :size="14" />{{ onlineFolders ? "导入 cURL" : "导入 cURL / 文件" }}
     </button>
     <span v-else class="grow"></span>
     <button type="button" class="btn" @click="apis.closeAdd()">取消</button>
-    <button v-if="picked && !showImport" type="button" class="btn primary" @click="submit()">
-      {{ primaryLabel }}
+    <button v-if="picked && !showImport" type="button" class="btn primary" :disabled="changedContext || reading || submitting || !!review" @click="submit()">
+      {{ submitting ? '正在保存…' : primaryLabel }}
     </button>
   </div>
 </template>
 
 <style scoped>
+.addressPreview {display:grid;grid-template-columns:auto minmax(0,1fr);gap:6px 12px;background:var(--light);padding:12px;border-radius:8px;font-size:13px}
+.addressPreview code {overflow-wrap:anywhere;white-space:normal}
+.addressPreview small {grid-column:1/-1;color:var(--muted);font-size:12px}
 /* ---------- 协议选择屏 ---------- */
 .pickerSub {
   margin: 0 0 10px;

@@ -9,6 +9,9 @@ import { useActions } from '@/composables/useActions'
 import { useDataSource } from '@/stores/dataSource'
 import { usePlatform } from '@/stores/platform'
 import { useSession, topSections } from '@/stores/session'
+import { useDefinitionDrafts } from '@/stores/definitionDrafts'
+import { useOnlineApis } from '@/stores/apis'
+import { useApiNavigation } from '@/composables/useApiNavigation'
 import { useUi } from '@/stores/ui'
 
 const session = useSession()
@@ -57,6 +60,8 @@ const directoryError = computed(
     (platform.contextStale || platform.serverStatus === 'down'),
 )
 
+const creatable = computed(() => platform.workspaces.filter(w => w.canCreateProject))
+const canCreate = computed(() => creatable.value.some(w => !space.value || w.workspaceId === space.value))
 const term = computed(() => query.value.trim().toLowerCase())
 const searching = computed(() => expanded.value || !!term.value || !!space.value)
 
@@ -176,7 +181,26 @@ function go(key: string) {
 }
 
 /* ---------------- 查找与切换 ---------------- */
-async function openProjectRow(p: ProjectView) {
+const drafts = useDefinitionDrafts()
+const onlineApis = useOnlineApis()
+const { openDetail } = useApiNavigation()
+function guardSwitch(proceed: () => void) {
+  drafts.guard(drafts.current.map(entry => entry.id), '切换', proceed, id => {
+    const index = onlineApis.items.findIndex(item => item.id === id)
+    if (index >= 0) openDetail(index, 'edit')
+  })
+}
+function changeLine(event: Event) {
+  const el = event.target as HTMLSelectElement
+  const next = el.value
+  el.value = platform.lineId
+  guardSwitch(() => platform.selectLine(next))
+}
+function openProjectRow(p: ProjectView) {
+  if (p.projectId === platform.projectId) return switchProject(p)
+  guardSwitch(() => void switchProject(p))
+}
+async function switchProject(p: ProjectView) {
   if (p.projectId === platform.projectId) {
     close()
     if(session.canOpen('api'))run('go:api')
@@ -269,7 +293,7 @@ function startCreate(seed = '') {
   slugOpen.value = false
   formError.value = ''
   conflict.value = false
-  const available = platform.workspaces.filter(w => w.canCreateProject)
+  const available = creatable.value
   formSpace.value = (available.find(w => w.workspaceId === space.value)
     ?? available.find(w => w.workspaceId === platform.currentProject?.workspaceId)
     ?? available[0])?.workspaceId ?? ''
@@ -298,7 +322,7 @@ const conflictMatch = computed(() => {
 })
 
 async function submitCreate() {
-  if (submitting.value || submitted.value || !formSpace.value) return
+  if (submitting.value || submitted.value || !creatable.value.some(w => w.workspaceId === formSpace.value)) return
   const name = formName.value.trim()
   const slug = formSlug.value.trim()
   formError.value = ''
@@ -399,7 +423,7 @@ async function submitCreate() {
           aria-label="切换协作线"
           :value="platform.lineId"
           :disabled="busy"
-          @change="platform.selectLine(($event.target as HTMLSelectElement).value)"
+          @change="changeLine"
         >
           <option v-for="l in platform.lines" :key="l.lineId" :value="l.lineId">
             {{ l.name }}
@@ -487,7 +511,7 @@ async function submitCreate() {
     <template v-else-if="mode === 'online'">
       <div class="sourceRow manageRow">
         <button class="link" @click="manage">空间与项目管理</button>
-        <button v-if="platform.projects.length" class="primaryBtn" @click="startCreate()">
+        <button v-if="platform.projects.length && canCreate" class="primaryBtn" @click="startCreate()">
           ＋ 新建项目
         </button>
       </div>
@@ -525,7 +549,7 @@ async function submitCreate() {
       </div>
       <div v-else-if="!platform.projects.length" class="emptyState">
         <span>{{ platform.workspaces[0]?.displayName || "当前空间" }} · 还没有项目</span>
-        <button class="primaryBtn" @click="startCreate()">创建第一个项目</button>
+        <button v-if="canCreate" class="primaryBtn" @click="startCreate()">创建第一个项目</button>
       </div>
       <div v-else ref="listEl" class="list">
         <button
@@ -546,7 +570,7 @@ async function submitCreate() {
           <span class="tail">{{ p.projectId === platform.projectId ? '✓ 当前' : '→' }}</span>
         </button>
         <button
-          v-if="searching && !visibleRows.length && term"
+          v-if="canCreate && searching && !visibleRows.length && term"
           class="item"
           :disabled="busy"
           @click="startCreate(query.trim())"

@@ -5,14 +5,19 @@
  * + 搜索 + 服务清单（按协议顺序排序）。打开条目走 store.openItem，并由壳层切换路由。
  * 新建协议（P1·07）：创建成功后经既有 open 上报直达该对象调试/详情页（AppShell A05），不再停留在协议中心。
  */
-import { availableExecModes } from '@/exec'
+import { useRouter } from 'vue-router'
+import { projectRequests } from '@/composables/useOnlineWorkbench'
+import { openProjectRequest } from '@/composables/openProjectRequest'
+import { usePlatform } from '@/stores/platform'
+import { useSession } from '@/stores/session'
+import { availableExecModes, EXEC_MODE_LABEL } from '@/exec'
 import type { ExecKind } from '@/exec/types'
 import { computed } from 'vue'
 import AppIcon from '@/components/icons/AppIcon.vue'
 import MethodBadge from '@/components/domain/MethodBadge.vue'
 import ApiCreateDialog from '@/components/domain/ApiCreateDialog.vue'
-import { useApis, type CreatePayload } from '@/stores/apis'
-import { useDataSource, type OnlineObjectVM } from '@/stores/dataSource'
+import { useApis, useOnlineApis, type CreatePayload } from '@/stores/apis'
+import { useDataSource } from '@/stores/dataSource'
 import { useUi } from '@/stores/ui'
 import {
   groups,
@@ -24,46 +29,20 @@ import {
   type ProtoKind,
 } from '@/mocks/apis'
 
-const apis = useApis()
 const ui = useUi()
+const router = useRouter()
+const platform = usePlatform()
+const session = useSession()
 const dataSource = useDataSource()
-
-/** F04：在线模式直接读取协作线快照映射的统一 ViewModel（只读，不展示/编辑本地集合） */
-const dsMode = computed(() => dataSource.mode.value)
-const onlineMode = computed(() => dsMode.value === 'online')
-const onlineOps = computed<OnlineObjectVM[]>(() => {
-  if (!onlineMode.value) return []
-  const q = apis.centerQ.trim().toLowerCase()
-  return dataSource.onlineObjects.value
-    .filter((o) => o.kind === 'operation' || o.kind === 'folder')
-    .filter((o) => {
-      if (!q) return true
-      return (
-        o.name.toLowerCase().includes(q) ||
-        o.path.toLowerCase().includes(q) ||
-        o.method.toLowerCase().includes(q) ||
-        o.id.toLowerCase().includes(q)
-      )
-    })
-    .sort((a, b) => {
-      if (a.kind !== b.kind) return a.kind === 'folder' ? -1 : 1
-      return a.name.localeCompare(b.name)
-    })
-})
-const onlineContext = computed(() => dataSource.contextLabel.value)
-const onlineRev = computed(() => dataSource.onlineRev.value)
-const onlineRootHash = computed(() => dataSource.onlineRootHash.value)
-const onlineLoading = computed(() => dataSource.onlineLoading.value)
-const onlineError = computed(() => dataSource.onlineError.value)
-const workspaceMode = computed(() => dsMode.value === 'workspace')
-
-function openOnlineObject(obj: OnlineObjectVM): void {
-  try {
-    dataSource.openOnlineDiff('', obj.id)
-  } catch (err) {
-    ui.toast(err instanceof Error ? err.message : String(err))
-  }
-}
+const onlineMode = computed(() => dataSource.mode.value === 'online')
+const workspaceMode = computed(() => dataSource.mode.value === 'workspace')
+const apis = onlineMode.value ? useOnlineApis() : useApis()
+const items = computed(() =>
+  onlineMode.value ? projectRequests(dataSource.onlineObjects.value).items : apis.items,
+)
+const onlineLoading = dataSource.onlineLoading
+const onlineError = dataSource.onlineError
+const groupNames = computed(() => (onlineMode.value ? apis.searchGroups : groups))
 
 const emit = defineEmits<{
   open: [i: number]
@@ -73,18 +52,18 @@ type Kind = ProtoKind | 'all'
 
 /** 筛选项由集合实际协议生成（不再写死五类），顺序沿用 protoOrder；激活中的筛选暂无匹配也保留（计数 0） */
 const kinds = computed<Kind[]>(() => {
-  const present = new Set(apis.items.map((x) => protoOf(x.m)))
+  const present = new Set(items.value.map((x) => protoOf(x.m)))
   if (apis.filterBy !== 'all') present.add(apis.filterBy)
   return ['all', ...protoOrder.filter((k) => present.has(k))]
 })
 
 /** 协议计数（原型 catalogBar 的 small）；「全部」= 总数，与各类合计恒一致 */
 const countFor = (k: Kind): number =>
-  apis.items.filter((x) => k === 'all' || protoOf(x.m) === k).length
+  items.value.filter((x) => k === 'all' || protoOf(x.m) === k).length
 
 /** 清单行：按 MCP→A2A→…→HTTP 排序后过滤（原型 inventory()） */
 const rows = computed(() =>
-  apis.items
+  items.value
     .map((x, i) => ({ x, i }))
     .sort((a, b) => apis.sortForCatalog(a.x, b.x))
     .filter((r) => apis.availableInCatalog(r.x)),
@@ -93,11 +72,16 @@ const rows = computed(() =>
 function capTagFor(x: ApiItem): string {
   if (x.config?.transport === 'stdio') return '仅可预览'
   const modes = availableExecModes(protoOf(x.m).toLowerCase() as ExecKind)
-  if (modes.some((m) => m !== 'sim')) return '可直接调试'
+  if (modes.some((m) => m !== 'sim')) return modes.map((m) => EXEC_MODE_LABEL[m]).join(' / ')
   return modes.includes('sim') ? '仅模拟' : '需桌面端'
 }
 
 function onOpen(i: number): void {
+  if (onlineMode.value) {
+    const id = items.value[i]?.id
+    if (!id || !openProjectRequest(router, id)) ui.toast('接口不可用，请刷新当前分支')
+    return
+  }
   apis.openItem(i)
   emit('open', i)
 }
@@ -130,17 +114,15 @@ function openCreate(kind?: ProtoKind): void {
       <div>
         <h1>协议中心</h1>
         <p v-if="onlineMode" class="sub">
-          在线项目 · {{ onlineContext }} · rev {{ onlineRev }} · {{ onlineOps.length }} 个对象
-          <span v-if="onlineRootHash" class="mute mono" :title="onlineRootHash">
-            · root {{ onlineRootHash.slice(0, 12) }}…
-          </span>
+          {{ platform.currentProject?.displayName }} / {{ platform.currentLine?.name }} ·
+          {{ items.length }} 个接口与服务
         </p>
         <p v-else-if="workspaceMode" class="sub">
           桌面工作区 · {{ dataSource.workspaceName.value || dataSource.workspaceRoot.value }} ·
-          {{ apis.items.length }} 个接口与服务
+          {{ items.length }} 个接口与服务
           <span v-if="dataSource.workspaceDirty.value" class="tag">待写回</span>
         </p>
-        <p v-else class="sub">订单中心 · {{ apis.items.length }} 个接口与服务</p>
+        <p v-else class="sub">订单中心 · {{ items.length }} 个接口与服务</p>
       </div>
       <button
         v-if="!onlineMode && apis.canAct('add')"
@@ -161,39 +143,10 @@ function openCreate(kind?: ProtoKind): void {
       </button>
     </div>
 
-    <!-- F04：在线模式：读取协作线快照的统一 ViewModel（只读，不展示本地集合） -->
-    <template v-if="onlineMode">
-      <div v-if="onlineError" class="notice">{{ onlineError }}</div>
-      <div v-else-if="onlineLoading && !onlineOps.length" class="notice">正在读取在线快照…</div>
-      <div id="inventory" class="onlineInventory">
-        <button
-          v-for="o in onlineOps"
-          :key="o.id"
-          type="button"
-          class="inventoryRow"
-          :title="`在线对象 ${o.id} · rev ${o.rev} · ${o.digest}`"
-          @click="openOnlineObject(o)"
-        >
-          <span class="glyph" :style="{ '--tone': o.kind === 'folder' ? '#788bfc' : '#55b5f6' }">
-            <AppIcon :name="o.kind === 'folder' ? 'folder' : 'globe'" :size="18" />
-          </span>
-          <div class="grow">
-            <div class="row">
-              <strong class="cut">{{ o.name }}</strong>
-              <span v-if="o.method" class="method">{{ o.method }}</span>
-              <span class="tag">{{ o.kind }}</span>
-            </div>
-            <div class="cut mono">{{ o.path || o.folder || o.id }}</div>
-          </div>
-          <span class="mute mono" :title="o.digest">已提交 r{{ o.rev }}</span>
-          <AppIcon name="chevron-right" :size="16" />
-        </button>
-        <div v-if="!onlineOps.length && !onlineLoading" class="empty">
-          {{ onlineError ? '无法读取在线快照' : '当前协作线快照没有可展示的接口或目录' }}
-        </div>
-      </div>
-    </template>
-
+    <div v-if="onlineMode && onlineError" class="notice">{{ onlineError }}</div>
+    <div v-else-if="onlineMode && onlineLoading && !items.length" class="notice">
+      正在读取在线快照…
+    </div>
     <template v-else>
       <div class="catalogBar">
         <button
@@ -221,7 +174,8 @@ function openCreate(kind?: ProtoKind): void {
       <div id="inventory">
         <button
           v-for="r in rows"
-          :key="r.i"
+          :key="r.x.id || r.i"
+          :title="onlineMode ? r.x.id : undefined"
           type="button"
           class="inventoryRow"
           @click="onOpen(r.i)"
@@ -233,20 +187,26 @@ function openCreate(kind?: ProtoKind): void {
             <div class="row">
               <strong class="cut">{{ r.x.name }}</strong>
               <MethodBadge :m="r.x.m" /><span class="mute">{{
-                r.x.draft || r.x.scratch
-                  ? '草稿'
-                  : dataSource.workspaceRoot.value
-                    ? '工作区'
-                    : '本地'
+                onlineMode
+                  ? protocolName(protoOf(r.x.m))
+                  : r.x.draft || r.x.scratch
+                    ? '草稿'
+                    : dataSource.workspaceRoot.value
+                      ? '工作区'
+                      : '本地'
               }}</span>
             </div>
             <div class="cut mono">
-              {{ r.x.config?.transport === 'stdio' ? r.x.config.command : r.x.url }}
+              {{
+                r.x.config?.transport === 'stdio'
+                  ? r.x.config.command
+                  : (r.x.docEndpoint?.path ?? r.x.url)
+              }}
             </div>
           </div>
-          <span class="mute desk">{{ r.x.config?.transport || groups[r.x.g] }}</span>
+          <span class="mute desk">{{ r.x.config?.transport || groupNames[r.x.g] }}</span>
           <span class="tag">{{ capTagFor(r.x) }}</span>
-          <AppIcon name="chevron-right" :size="16" />
+          <span class="link">{{ session.can('run') ? '打开调试' : '查看文档' }}</span>
         </button>
         <div v-if="!rows.length" class="empty">
           没有匹配结果　<button type="button" class="link" @click="apis.resetFilters()">
@@ -254,6 +214,11 @@ function openCreate(kind?: ProtoKind): void {
           </button>
         </div>
       </div>
+      <details v-if="onlineMode && dataSource.onlineSnapshot.value" class="sub">
+        <summary>版本信息</summary>
+        r{{ dataSource.onlineRev.value }} ·
+        <code style="overflow-wrap: anywhere">{{ dataSource.onlineRootHash.value }}</code>
+      </details>
     </template>
   </section>
 </template>

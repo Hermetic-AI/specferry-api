@@ -14,6 +14,7 @@ import org.springframework.security.web.context.HttpSessionSecurityContextReposi
 import org.springframework.security.web.context.SecurityContextRepository;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RestController;
 
@@ -36,9 +37,11 @@ public class AuthController {
     public static final String PATH_BOOTSTRAP = "/api/v1/auth/bootstrap";
     public static final String PATH_LOGIN = "/api/v1/auth/login";
     public static final String PATH_ME = "/api/v1/auth/me";
+    public static final String PATH_PROFILE = "/api/v1/auth/profile";
     public static final String PATH_LOGOUT = "/api/v1/auth/logout";
 
     private final ObjectProvider<AuthService> authService;
+    private final ObjectProvider<ProfileService> profiles;
 
     private final ObjectProvider<BootstrapService> bootstrapService;
 
@@ -48,8 +51,9 @@ public class AuthController {
     private final SecurityContextRepository securityContextRepository = new HttpSessionSecurityContextRepository();
 
     public AuthController(ObjectProvider<AuthService> authService, ObjectProvider<BootstrapService> bootstrapService,
-            AuthSessionRegistry sessionRegistry) {
+            AuthSessionRegistry sessionRegistry, ObjectProvider<ProfileService> profiles) {
         this.authService = authService;
+        this.profiles = profiles;
         this.bootstrapService = bootstrapService;
         this.sessionRegistry = Objects.requireNonNull(sessionRegistry, "sessionRegistry must not be null");
     }
@@ -134,12 +138,22 @@ public class AuthController {
      * @return 当前用户信息
      */
     @GetMapping(PATH_ME)
-    public MeResponse me(Authentication authentication) {
+    public ProfileService.Profile me(Authentication authentication) {
+        return profiles.getObject().current(principal(authentication));
+    }
+
+    @PutMapping(PATH_PROFILE)
+    public ProfileService.Profile updateProfile(Authentication authentication,
+            @Valid @RequestBody ProfileService.Update input) {
+        return profiles.getObject().update(principal(authentication), input);
+    }
+
+    private static AuthenticatedUser principal(Authentication authentication) {
         if (!(authentication.getPrincipal() instanceof AuthenticatedUser user)) {
             // 非本服务签发的主体（如外部装配的认证）没有完整的用户信息，按未登录处理
             throw new AuthenticationFailed("AUTH_NO_SESSION");
         }
-        return new MeResponse(user.userId().value(), user.displayName(), user.username());
+        return user;
     }
 
     /**

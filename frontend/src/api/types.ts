@@ -10,6 +10,17 @@ export interface MeResponse {
   userId: string
   displayName: string
   username: string
+  email?: string | null
+  avatar?: AvatarStyle
+}
+
+export type AvatarStyle = 'portrait' | 'blue' | 'teal' | 'violet' | 'amber' | 'rose'
+
+export interface ProfileUpdate {
+  expectedUserId: string
+  displayName: string
+  email: string | null
+  avatar: AvatarStyle
 }
 
 export interface LoginRequest {
@@ -97,7 +108,13 @@ export interface ImportCounts {
 export interface ImportPreview {
   baseRev: number
   planToken: string
-  changes: { action: 'add' | 'update' | 'keep'; objectId: string; kind: string; identity: string }[]
+  changes: {
+    action: 'add' | 'update' | 'keep'
+    objectId: string
+    kind: string
+    identity: string
+    fieldChanges?: { path: string; reason: 'removed' | 'incompatible' | 'retained' | 'updated' }[]
+  }[]
   conflicts: { objectId: string | null; reason: string; message: string }[]
   losses: ImportLossView[]
   warning: string | null
@@ -113,11 +130,22 @@ export interface ImportOpenApiResponse {
   warning: string | null
 }
 
+export interface ExportSelection {
+  expectedRev: number
+  keep: string[]
+}
+
+export interface ExportPreview {
+  rev: number
+  conflicts: import('@/formats/openapiConflicts').OpenApiConflict[]
+  losses: ImportLossView[]
+}
+
 export interface ExportOpenApiFile {
   body: ArrayBuffer
   contentType: string
   filename: string
-  /** X-Specferry-Export-Warnings：blocked 级损失条目数（0 表示无该头） */
+  /** X-Specferry-Export-Warnings：转换提醒条目数（0 表示无该头） */
   warnings: number
 }
 

@@ -15,6 +15,7 @@ import { useShell } from '@/composables/useShell'
 import { documentationPath } from '@/utils/apiDocumentation'
 
 const router = useRouter()
+defineEmits<{ ask: [] }>()
 const platform = usePlatform()
 const session = useSession()
 const { hasEndpointActions, openEndpointMenu } = useEndpointActions()
@@ -103,6 +104,14 @@ watch(
 watch([page, scope, results], () => {
   if (tableArea.value) tableArea.value.scrollTop = 0
 })
+function openResult(event: KeyboardEvent, index?: number) {
+  if (event.isComposing || event.keyCode === 229 || event.repeat || index === undefined) return
+  event.preventDefault()
+  event.stopPropagation()
+  const debug = event.ctrlKey || event.metaKey
+  if (debug && !session.can('run')) return
+  openDetail(index, debug ? 'debug' : 'doc')
+}
 </script>
 
 <template>
@@ -113,6 +122,9 @@ watch([page, scope, results], () => {
           <AppIcon name="panel-left" />
         </button>
         <span class="cut">{{ project || '接口集合' }}</span>
+        <span v-if="team && source.onlineSnapshot.value" class="cut">
+          {{ platform.currentLine?.name }} · r{{ source.onlineRev.value }}
+        </span>
         <template v-if="scope">
           <AppIcon name="chevron-right" :size="13" />
           <button @click="selectFolder()">全部接口</button>
@@ -125,14 +137,22 @@ watch([page, scope, results], () => {
       <div class="heading">
         <h1 class="cut" :title="title">{{ title }}</h1>
         <span class="count" aria-live="polite">{{ results.length }}</span>
-        <div v-if="canCreate" class="overviewActions">
+        <div v-if="canCreate || team" class="overviewActions">
+          <button v-if="team && canCreate" class="btn sourceImport" @click="router.push('/formats?target=online&source=code&from=api')">
+            <AppIcon name="code" :size="15" />源码导入
+          </button>
+          <button v-if="team && platform.can('contract.read')" class="btn ask" aria-label="问接口"
+            :disabled="!source.onlineSnapshot.value" @click="$emit('ask')">
+            <AppIcon name="bot" :size="16" /><span>问接口</span>
+          </button>
           <button
+            v-if="canCreate"
             class="btn"
             @click="router.push(team ? '/formats?target=online' : '/formats?target=local')"
           >
             <AppIcon name="upload" :size="15" />导入
           </button>
-          <button class="btn primary" @click="openNewMenu($event.currentTarget)">
+          <button v-if="canCreate" class="btn primary" @click="openNewMenu($event.currentTarget)">
             <AppIcon name="plus" :size="15" />新建接口
           </button>
         </div>
@@ -143,7 +163,9 @@ watch([page, scope, results], () => {
           <input
             type="search"
             aria-label="搜索接口清单"
-            placeholder="搜索接口名称、路径或目录"
+            placeholder="筛选当前列表 · 名称、路径或目录"
+            title="Enter 阅读首条结果，Ctrl+Enter 调试"
+            @keydown.enter="openResult($event, visibleRows[0]?.index)"
             :value="apis.treeFilter"
             @input="apis.setFilter(($event.target as HTMLInputElement).value)"
           />
@@ -183,7 +205,7 @@ watch([page, scope, results], () => {
             @click="openDetail(row.index)"
           >
             <td>
-              <button class="name" :title="row.name">
+              <button class="name" :title="row.name + ' · Ctrl+Enter 调试'" @keydown.enter="openResult($event, row.index)">
                 <AppIcon v-if="apis.stars.has(row.index)" name="star" :size="13" />
                 <span class="cut">{{ row.name }}</span>
               </button>
@@ -484,7 +506,7 @@ footer button:disabled {
   h1 {
     font-size: 18px;
   }
-  .overviewActions .btn:first-child {
+  .overviewActions .sourceImport, .overviewActions .ask span {
     display: none;
   }
   .filters .search {

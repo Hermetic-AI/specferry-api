@@ -8,6 +8,7 @@ import com.fasterxml.jackson.dataformat.yaml.YAMLMapper;
 import io.specferry.apps.server.api.dto.ImportOpenApiResponse;
 import io.specferry.apps.server.api.dto.LossView;
 import io.specferry.apps.server.api.dto.OpenApiExportFile;
+import io.specferry.apps.server.api.dto.OpenApiExportPreview;
 import io.specferry.apps.server.SpecFerryProperties;
 import io.specferry.apps.server.auth.ProjectAccessGuard;
 import io.specferry.apps.server.auth.UserDirectory;
@@ -23,6 +24,7 @@ import io.specferry.core.model.revision.ChangeCommand;
 import io.specferry.core.model.revision.ChangeOp;
 import io.specferry.core.model.revision.ChangeResult;
 import io.specferry.core.model.revision.LineHead;
+import io.specferry.core.model.revision.LineNotFoundException;
 import io.specferry.core.model.revision.ReplayedChange;
 import io.specferry.core.model.revision.RevisionConflict;
 import io.specferry.core.model.revision.RevisionStore;
@@ -30,6 +32,7 @@ import io.specferry.core.model.revision.StoredObject;
 import io.specferry.tooling.formats.ImportLoss;
 import io.specferry.tooling.formats.OpenApiCodec;
 import io.specferry.tooling.formats.OpenApiExport;
+import io.specferry.tooling.formats.OpenApiExporter;
 import io.specferry.tooling.formats.OpenApiImport;
 import io.specferry.tooling.formats.OpenApiParseException;
 import org.springframework.beans.factory.ObjectProvider;
@@ -54,7 +57,7 @@ import java.util.stream.Collectors;
  * <p>导入（P0-01）：probe/decode（tooling:formats）→ 与目标线现有活动对象做稳定身份合并：
  * settings 单例复用现有 ID、folder 按 payload.name、operation 优先 payload.provenance.key
  * 其次 contract.method+path、schema 按 payload.name；候选 ID 重映射到既有 ID（含 folder
- * parentId），新对象保留新 ID；保留既有对象的 manual/examples/tests；仅对最终 payload/parentId/
+ * parentId），新对象保留新 ID；既有对象按 {@link OpenApiMergePolicy} 保留执行配置与本地内容；仅对最终 payload/parentId/
  * orderKey/kind 有变化的对象生成 Upsert，内容一致则跳过（同文档新键重导不增版，noop=true）。
  * blocked 级损失默认拒绝（422），{@code allowLossy=true} 时允许并 warning；preview 复用同一
  * 合并计划但不写库。导入同样做最终对象集业务校验（{@link ObjectSetValidator}）与
@@ -98,9 +101,6 @@ public class ImportExportServiceImpl implements ImportExportService {
     private static final String REASON_AMBIGUOUS_SCHEMA = "AMBIGUOUS_SCHEMA_MATCH";
     private static final String REASON_TARGET_COLLISION = "TARGET_ID_COLLISION";
     private static final String REASON_VALIDATION_FAILED = "VALIDATION_FAILED";
-
-    /** 合并时保留既有对象的人工说明与样例/测试字段（候选缺失或覆盖时都以已有值为准）。 */
-    private static final List<String> PRESERVED_FIELDS = List.of("manual", "examples", "tests");
 
     /** blocked 级损失在 allowLossy=true 时的提示模板。 */
     private static final String WARNING_BLOCKED_LOSSES = "文档包含 %d 条阻断级损失（severity=blocked），"
@@ -279,14 +279,17 @@ public class ImportExportServiceImpl implements ImportExportService {
      */
     private static String computePlanToken(long baseRev, String baseRootHash, Sha256Digest documentHash,
             MergePlan plan) {
-        StringBuilder canonical = new StringBuilder("import-plan\n")
+        // 归属策略升级后，旧客户端缓存的预览必须重新核对。
+        StringBuilder canonical = new StringBuilder("import-plan-v2\n")
                 .append(baseRev).append('\n')
                 .append(baseRootHash).append('\n')
                 .append(documentHash.toHex()).append('\n');
         // 新对象每次解析都会生成新的候选 UUID，因此令牌只能绑定稳定身份（kind + identity），
         // 不能绑定候选 objectId，否则 preview 与 apply 两次解析永远不匹配。
         List<String> changeLines = plan.changes().stream()
-                .map(change -> change.action() + "|" + change.kind() + "|" + change.identity())
+                .map(change -> change.action() + "|" + change.kind() + "|" + change.identity() + "|"
+                        + change.fieldChanges().stream().map(f -> f.reason() + ":" + f.path())
+                                .sorted().collect(Collectors.joining("|")))
                 .sorted()
                 .toList();
         for (String line : changeLines) {
@@ -304,32 +307,67 @@ public class ImportExportServiceImpl implements ImportExportService {
 
     @Override
     public OpenApiExportFile exportOpenApi(String projectId, String lineId, String format, String principalName) {
+        return exportOpenApi(projectId, lineId, format, principalName, null);
+    }
+
+    @Override
+    public OpenApiExportPreview previewExport(String projectId, String lineId, String principalName,
+            OpenApiExportPreview.Selection selection) {
+        ExportSnapshot snapshot = prepareExport(projectId, lineId, principalName, selection);
+        return OpenApiExportPreview.of(snapshot.rev(), snapshot.result());
+    }
+
+    private record ExportSnapshot(long rev, OpenApiExport result) {}
+
+    private ExportSnapshot prepareExport(String projectId, String lineId, String principalName,
+            OpenApiExportPreview.Selection selection) {
         ObjectId project = parseObjectId(projectId, FIELD_PROJECT_ID);
         ObjectId line = parseObjectId(lineId, FIELD_LINE_ID);
         ObjectId actorId = userDirectory().requireByUsername(principalName).userId();
         // docs/04 §2.2：导出按 contract.read 授权
         ProjectAccessGuard accessGuard = accessGuardProvider.getIfAvailable();
         if (accessGuard != null) {
-            accessGuard.checkContractRead(project, actorId);
+            accessGuard.checkLineRead(project, line, actorId);
         }
 
-        List<IrObject> objects = revisionStoreProvider.getObject().loadAll(project, line).stream()
+        RevisionStore store = revisionStoreProvider.getObject();
+        long rev = store.head(project, line).orElseThrow(() -> new LineNotFoundException(project, line)).rev();
+        if (selection != null) {
+            if (selection.expectedRev() == null || selection.keep() == null) {
+                throw new ChangeValidationException(FIELD_DOCUMENT, "请提供检查过的版本和保留对象列表");
+            }
+            if (selection.expectedRev() != rev) {
+                throw new RevisionConflict(RevisionConflict.Reason.EXPECTED_REV_MISMATCH, null, rev);
+            }
+        }
+        List<IrObject> objects = store.loadAtRevision(project, line, rev).stream()
                 .map(ImportExportServiceImpl::toIrObject)
                 .toList();
-        OpenApiExport export;
         try {
-            export = OpenApiCodec.encode(objects);
+            return new ExportSnapshot(rev, OpenApiExporter.encode(
+                    objects, selection == null ? List.of() : selection.keep()));
         } catch (IllegalArgumentException e) {
             // 导出前置条件不满足（如 settings 重复、folder/schema 重名）：统一 422
             throw new ChangeValidationException(FIELD_DOCUMENT, e.getMessage());
         }
+    }
+
+    @Override
+    public OpenApiExportFile exportOpenApi(String projectId, String lineId, String format, String principalName,
+            OpenApiExportPreview.Selection selection) {
+        OpenApiExport export = prepareExport(projectId, lineId, principalName, selection).result();
+        for (ImportLoss loss : export.losses()) {
+            if (ImportLoss.SEVERITY_BLOCKED.equals(loss.severity())) {
+                throw new ChangeValidationException(FIELD_LOSSES, loss.fallback());
+            }
+        }
         String normalizedFormat = format == null ? "" : format.toLowerCase(Locale.ROOT);
-        int blocked = blockedCount(export);
+        int warnings = export.losses().size();
         return switch (normalizedFormat) {
             case FORMAT_JSON -> new OpenApiExportFile(OpenApiCodec.toJsonString(export.document()),
-                    CONTENT_TYPE_JSON, EXPORT_FILENAME_JSON, blocked);
+                    CONTENT_TYPE_JSON, EXPORT_FILENAME_JSON, warnings);
             case FORMAT_YAML -> new OpenApiExportFile(toYaml(export.document()),
-                    CONTENT_TYPE_YAML, EXPORT_FILENAME_YAML, blocked);
+                    CONTENT_TYPE_YAML, EXPORT_FILENAME_YAML, warnings);
             default -> throw new ChangeValidationException(FIELD_FORMAT, "format 只接受 json 或 yaml");
         };
     }
@@ -396,8 +434,7 @@ public class ImportExportServiceImpl implements ImportExportService {
     // ------------------------------------------------------------------
 
     /**
-     * 根据既有活动对象与候选对象构建合并计划：重映射候选 ID（含 parentId）、保留既有
-     * manual/examples/tests、比较最终对象与既有对象并只对变化项生成 Upsert。
+     * 新对象使用重映射后的目录。已有对象按字段归属合并，仅对最终值有变化的对象生成 Upsert。
      */
     private static MergePlan buildPlan(Map<ObjectId, StoredObject> existing, OpenApiImport parsed) {
         ExistingIndex index = indexExisting(existing);
@@ -434,26 +471,21 @@ public class ImportExportServiceImpl implements ImportExportService {
             ObjectId parentId = candidate.parentId() == null
                     ? null
                     : idMap.getOrDefault(candidate.parentId(), candidate.parentId());
-            ObjectNode payload = candidate.payload().deepCopy();
             StoredObject existingMatch = matched.get(candidate.id());
-            if (existingMatch != null) {
-                preserveExistingFields(existingMatch.payload(), payload);
+            List<ImportOpenApiResponse.FieldChange> fields = new ArrayList<>();
+            IrObject finalObject = existingMatch == null
+                    ? IrObject.of(candidate.kind(), targetId, parentId, candidate.orderKey(), candidate.payload())
+                    : OpenApiMergePolicy.merge(existingMatch, candidate, parentId, fields);
+            if (existingMatch != null && candidate.kind() == ObjectKind.SETTINGS) {
+                OpenApiMergePolicy.checkAuthReferences(existing.values(), existingMatch, finalObject, conflicts);
             }
-            IrObject finalObject = IrObject.of(candidate.kind(), targetId, parentId,
-                    candidate.orderKey(), payload);
-            String identity = identityOf(candidate);
-            if (existingMatch == null) {
+            String action = existingMatch == null ? ACTION_ADD
+                    : sameObject(existingMatch, finalObject) ? ACTION_KEEP : ACTION_UPDATE;
+            if (!ACTION_KEEP.equals(action)) {
                 ops.add(new ChangeOp.Upsert(finalObject, null));
-                changes.add(new ImportOpenApiResponse.PreviewChange(ACTION_ADD, targetId.value(),
-                        finalObject.kind().code(), identity));
-            } else if (sameObject(existingMatch, finalObject)) {
-                changes.add(new ImportOpenApiResponse.PreviewChange(ACTION_KEEP, targetId.value(),
-                        finalObject.kind().code(), identity));
-            } else {
-                ops.add(new ChangeOp.Upsert(finalObject, null));
-                changes.add(new ImportOpenApiResponse.PreviewChange(ACTION_UPDATE, targetId.value(),
-                        finalObject.kind().code(), identity));
             }
+            changes.add(new ImportOpenApiResponse.PreviewChange(action, targetId.value(),
+                    finalObject.kind().code(), identityOf(candidate), fields));
         }
         return new MergePlan(ops, changes, conflicts, existing);
     }
@@ -544,16 +576,6 @@ public class ImportExportServiceImpl implements ImportExportService {
                             + "，无法确定合并目标"));
         }
         return matches.get(0);
-    }
-
-    /** 既有对象的人工说明与样例/测试字段优先保留（候选缺失或覆盖都不覆盖已有值）。 */
-    private static void preserveExistingFields(ObjectNode existingPayload, ObjectNode candidatePayload) {
-        for (String field : PRESERVED_FIELDS) {
-            JsonNode existingValue = existingPayload.get(field);
-            if (existingValue != null && !existingValue.isNull()) {
-                candidatePayload.set(field, existingValue.deepCopy());
-            }
-        }
     }
 
     /** 最终对象与既有对象是否完全一致（kind/parentId/orderKey/payload 全部相等）。 */
@@ -660,12 +682,6 @@ public class ImportExportServiceImpl implements ImportExportService {
 
     private static int blockedLosses(OpenApiImport parsed) {
         return (int) parsed.losses().stream()
-                .filter(loss -> ImportLoss.SEVERITY_BLOCKED.equals(loss.severity()))
-                .count();
-    }
-
-    private static int blockedCount(OpenApiExport export) {
-        return (int) export.losses().stream()
                 .filter(loss -> ImportLoss.SEVERITY_BLOCKED.equals(loss.severity()))
                 .count();
     }

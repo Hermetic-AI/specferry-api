@@ -11,6 +11,7 @@ export interface PopItem {
   label: string
   /** 图标名，对应原型 I(icon) 的名字 */
   icon?: string
+  iconColor?: string
   /** 选中态：渲染 .choice.active 并追加 check 图标 */
   active?: boolean
   danger?: boolean
@@ -29,6 +30,7 @@ export interface ModalState {
 
 /** 下拉层状态；x/y 为锚点左沿/下沿的原始坐标，防溢出与向上翻转由 AppPop 按自身尺寸微调 */
 export interface PopState {
+  layout?: 'create'
   items: PopItem[]
   x: number
   y: number
@@ -53,12 +55,17 @@ export const useUi = defineStore('ui', () => {
 
   /** App 启动时应用一次当前主题 */
   function initTheme() {
+    try {
+      if (localStorage.getItem('specferry.theme') === 'dark') theme.value = 'dark'
+    } catch { /* 存储受限时使用会话主题 */ }
     document.body.classList.toggle('dark', theme.value === 'dark')
   }
 
   /** 切换主题（原型 'theme' 动作：body.dark 开关） */
   function toggleTheme() {
     theme.value = theme.value === 'light' ? 'dark' : 'light'
+    try { localStorage.setItem('specferry.theme', theme.value) }
+    catch { toast('存储不可用，主题仅在本次打开期间生效') }
     document.body.classList.toggle('dark', theme.value === 'dark')
   }
 
@@ -76,6 +83,7 @@ export const useUi = defineStore('ui', () => {
 
   // ── 弹窗（#overlay > .dialog） ────────────────────────
   const modal = ref<ModalState | null>(null)
+  const paletteAboveModal = ref(false)
 
   /** 打开弹窗；同原型 modal() 先 hide() 清掉下拉层。支持对象与散参两种形态 */
   function openModal(state: ModalState): void
@@ -85,6 +93,7 @@ export const useUi = defineStore('ui', () => {
     component?: Component,
     props?: Record<string, unknown>,
   ) {
+    paletteAboveModal.value = false
     pop.value = null
     // V07：组件定义用 markRaw 包裹，避免被 reactive 深度代理触发
     // "Vue received a Component that was made a reactive object" 警告
@@ -95,6 +104,10 @@ export const useUi = defineStore('ui', () => {
   }
 
   function closeModal() {
+    if (paletteAboveModal.value) {
+      paletteAboveModal.value = false
+      return
+    }
     modal.value = null
   }
 
@@ -121,6 +134,7 @@ export const useUi = defineStore('ui', () => {
     message,
     toast,
     modal,
+    paletteAboveModal,
     openModal,
     closeModal,
     pop,

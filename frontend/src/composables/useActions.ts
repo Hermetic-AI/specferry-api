@@ -9,6 +9,7 @@ import { useShell } from '@/composables/useShell'
 import PaletteModal from '@/components/feedback/PaletteModal.vue'
 import RolePickerModal from '@/components/feedback/RolePickerModal.vue'
 import KeysModal from '@/components/feedback/KeysModal.vue'
+import ProfileModal from '@/components/feedback/ProfileModal.vue'
 import DemoModal from '@/components/feedback/DemoModal.vue'
 
 /**
@@ -56,10 +57,11 @@ export function useActions() {
         if (!(anchor instanceof Element)) return
         const items: PopItem[] = platform.isOnline
           ? [
-              { action: 'platform:logout', label: '退出登录', icon: 'arrow-right' },
+              { action: 'platform:profile', label: '个人信息', icon: 'user' },
               { action: 'theme', label: '切换主题', icon: 'moon' },
               { action: 'palette', label: '搜索功能', icon: 'search' },
               { action: 'keys', label: '快捷键', icon: 'terminal' },
+              { action: 'platform:logout', label: '退出登录', icon: 'arrow-right', danger: true },
             ]
           : [
               { action: 'go:login', label: '登录平台（在线协作）', icon: 'cloud' },
@@ -73,6 +75,10 @@ export function useActions() {
         return
       }
       case 'platform': {
+        if (arg === 'profile' && platform.isOnline) {
+          ui.openModal('个人信息', ProfileModal)
+          return
+        }
         if (arg === 'logout') {
           void platform
             .logout()

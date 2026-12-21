@@ -12,6 +12,8 @@ springBoot {
 // Flyway / MySQL 驱动由 adapters:mysql 提供（运行时传递可见）；JDBC starter 需编译期可见：
 // docs/04 §3 的本地身份实现（auth 包 JdbcIdentityProvider / JdbcUserDirectory 等）在服务端 JdbcTemplate 直查
 dependencies {
+    implementation 'io.agentscope:agentscope-core:2.0.5'
+    implementation 'io.agentscope:agentscope-extensions-model-openai:2.0.5'
     implementation project(':contract')
     implementation project(':core:model')
     implementation project(':core:policy')

@@ -7,6 +7,8 @@
 | [frontend](frontend/) | Vue 3、Vite、Electron，使用 Node.js 26 和 pnpm 12 |
 | [backend](backend/) | JDK 17、Gradle Wrapper、MySQL 8.4 |
 
+在线项目可从接口清单或文档页提问。默认只检索文档，按项目启用 AgentScope 模型调用的方法见[接口助手使用与配置](docs/assistant.md)。
+
 ## 本地开发
 
 在 backend 目录执行 `./gradlew build`。Windows 下使用 `.\gradlew.bat build`。数据库初始化和服务启动方法见[后端说明](backend/README.md)。

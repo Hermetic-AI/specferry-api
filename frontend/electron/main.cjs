@@ -1206,6 +1206,8 @@ function normalizePairHeaders(list) {
 /* F14：大响应流式下载（用户选择路径即授权，不经渲染进程回传完整 body） */
 ipcMain.handle('net:download', async (_evt, payload, defaultName) => {
   const req = { ...payload }
+  if (!['GET', 'HEAD'].includes(req.method))
+    return { ok: false, error: '重新请求仅支持 GET / HEAD' }
   delete req.__jar
   delete req.__maxBytes
   let destPath = null

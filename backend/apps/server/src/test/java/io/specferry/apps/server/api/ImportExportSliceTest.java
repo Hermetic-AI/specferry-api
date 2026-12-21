@@ -3,6 +3,7 @@ package io.specferry.apps.server.api;
 import io.specferry.apps.server.api.dto.ImportOpenApiResponse;
 import io.specferry.apps.server.api.dto.LossView;
 import io.specferry.apps.server.api.dto.OpenApiExportFile;
+import io.specferry.apps.server.api.dto.OpenApiExportPreview;
 import io.specferry.apps.server.security.SecurityConfig;
 import io.specferry.apps.server.service.ImportExportService;
 import io.specferry.apps.server.web.TraceIdConfig;
@@ -235,6 +236,44 @@ class ImportExportSliceTest {
         mvc.perform(get(ImportExportController.PATH_EXPORT, PROJECT_ID, LINE_ID))
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.code").value(ApiError.FORBIDDEN));
+    }
+
+    @Test
+    void exportPreviewDoesNotRevealObjectNamesToAnonymousUsers() throws Exception {
+        mvc.perform(get(ImportExportController.PATH_EXPORT + "/preview", PROJECT_ID, LINE_ID))
+                .andExpect(status().isUnauthorized());
+        org.mockito.Mockito.verifyNoInteractions(importExportService);
+    }
+
+    @Test
+    @WithMockUser
+    void previewAndDownloadForwardTheReviewedRevisionAndObjectIdentity() throws Exception {
+        String path = ImportExportController.PATH_EXPORT;
+        String id = ObjectId.newId().value();
+        var selection = new OpenApiExportPreview.Selection(7L, List.of(id));
+        String body = "{\"expectedRev\":7,\"keep\":[\"" + id + "\"]}";
+        var candidates = List.of(new OpenApiExportPreview.Candidate(id, "同名"),
+                new OpenApiExportPreview.Candidate(ObjectId.newId().value(), "同名"));
+        var conflicts = List.of(new OpenApiExportPreview.Conflict("GET", "/orders", candidates));
+        when(importExportService.previewExport(PROJECT_ID, LINE_ID, "user", null))
+                .thenReturn(new OpenApiExportPreview(7L, conflicts, List.of(
+                        new LossView("blocked", null, "", "DUPLICATE_PATH_METHOD", "选择保留项"))));
+        mvc.perform(get(path + "/preview", PROJECT_ID, LINE_ID))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.rev").value(7))
+                .andExpect(jsonPath("$.conflicts[0].candidates[0].id").value(id))
+                .andExpect(jsonPath("$.losses[0].severity").value("blocked"));
+        when(importExportService.previewExport(PROJECT_ID, LINE_ID, "user", selection))
+                .thenReturn(new OpenApiExportPreview(7L, conflicts, List.of(
+                        new LossView("warning", candidates.get(1).id(), "", "DUPLICATE_PATH_METHOD", "未导出"))));
+        mvc.perform(post(path + "/preview", PROJECT_ID, LINE_ID).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.losses[0].objectId").value(candidates.get(1).id()));
+        when(importExportService.exportOpenApi(PROJECT_ID, LINE_ID, "yaml", "user", selection))
+                .thenReturn(new OpenApiExportFile("openapi: 3.1.0", "application/yaml", "openapi.yaml", 1));
+        mvc.perform(post(path, PROJECT_ID, LINE_ID).param("format", "yaml").with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isOk()).andExpect(header().string(ImportExportController.EXPORT_WARNINGS_HEADER, "1"))
+                .andExpect(content().string("openapi: 3.1.0"));
     }
 
     @Test

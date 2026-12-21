@@ -39,6 +39,7 @@ import java.util.regex.Pattern;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.cookie;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -245,6 +246,31 @@ class AuthFlowIt {
 
     @Test
     @Order(5)
+    void profileIsSavedForCurrentAccountOnly() throws Exception {
+        // 资料更新仅作用于会话本人，旧标签页提交其他账号的资料时拒绝写入。
+        String profile = """
+                {"expectedUserId":"%s","displayName":"小舟","email":"zhou@example.com","avatar":"blue"}
+                """;
+        mvc.perform(put(AuthController.PATH_PROFILE).session(adminSession)
+                        .cookie(new Cookie(CSRF_COOKIE, adminCsrf)).header(CSRF_HEADER, adminCsrf)
+                        .contentType(MediaType.APPLICATION_JSON).content(profile.formatted(readonlyUserId.value())))
+                .andExpect(status().isUnauthorized());
+        mvc.perform(put(AuthController.PATH_PROFILE).session(adminSession)
+                        .cookie(new Cookie(CSRF_COOKIE, adminCsrf)).header(CSRF_HEADER, adminCsrf)
+                        .contentType(MediaType.APPLICATION_JSON).content(profile.formatted(adminUserId.value())))
+                .andExpect(status().isOk());
+        mvc.perform(get(AuthController.PATH_ME).session(adminSession))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.username").value(ADMIN_USERNAME))
+                .andExpect(jsonPath("$.displayName").value("小舟"))
+                .andExpect(jsonPath("$.email").value("zhou@example.com"))
+                .andExpect(jsonPath("$.avatar").value("blue"));
+        assertThat(jdbc.queryForObject("SELECT display_name FROM user_account WHERE id = ?",
+                String.class, readonlyUserId.toBytes())).isEqualTo(READONLY_USERNAME);
+    }
+
+    @Test
+    @Order(6)
     void logoutInvalidatesOldSession() throws Exception {
         mvc.perform(post(AuthController.PATH_LOGOUT)
                         .session(adminSession)

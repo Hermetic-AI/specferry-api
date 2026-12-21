@@ -20,6 +20,8 @@ import io.specferry.apps.server.service.DocReleaseNotReadyException;
 import io.specferry.apps.server.service.DocReleaseNotFoundException;
 import io.specferry.apps.server.service.DocService;
 import io.specferry.apps.server.service.DocSiteNotFoundException;
+import io.specferry.apps.server.service.ProjectArchivedException;
+import io.specferry.apps.server.service.LineArchivedException;
 import io.specferry.core.model.ObjectDigest;
 import io.specferry.core.model.ObjectId;
 import io.specferry.core.model.Sha256Digest;
@@ -33,6 +35,7 @@ import io.specferry.core.model.revision.RevisionStore;
 import io.specferry.core.policy.Action;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
@@ -95,18 +98,29 @@ public class DocServiceImpl implements DocService {
     private final ObjectProvider<ProjectAccessGuard> accessGuardProvider;
     private final ObjectProvider<RevisionStore> revisionStoreProvider;
     private final SpecFerryProperties properties;
+    private final JdbcTemplate jdbc;
 
     @Autowired
     public DocServiceImpl(ObjectProvider<DocStore> docStoreProvider,
             ObjectProvider<UserDirectory> userDirectoryProvider,
             ObjectProvider<ProjectAccessGuard> accessGuardProvider,
             ObjectProvider<RevisionStore> revisionStoreProvider,
-            SpecFerryProperties properties) {
+            SpecFerryProperties properties, Optional<JdbcTemplate> jdbc) {
         this.docStoreProvider = docStoreProvider;
         this.userDirectoryProvider = userDirectoryProvider;
         this.accessGuardProvider = accessGuardProvider;
         this.revisionStoreProvider = revisionStoreProvider;
         this.properties = properties;
+        this.jdbc = jdbc.orElse(null);
+    }
+
+    public DocServiceImpl(ObjectProvider<DocStore> docStoreProvider,
+            ObjectProvider<UserDirectory> userDirectoryProvider,
+            ObjectProvider<ProjectAccessGuard> accessGuardProvider,
+            ObjectProvider<RevisionStore> revisionStoreProvider,
+            SpecFerryProperties properties) {
+        this(docStoreProvider, userDirectoryProvider, accessGuardProvider, revisionStoreProvider, properties,
+                Optional.empty());
     }
 
     /** 兼容另一种参数顺序（properties 在 RevisionStore 之前），便于测试直接构造。 */
@@ -175,6 +189,11 @@ public class DocServiceImpl implements DocService {
             throw new ChangeValidationException(FIELD_PROJECT_ID, "发布目标项目与站点归属项目不一致");
         }
         // P0-03：校验协作线/rev 真实存在并取得不可变版本的根摘要；拒绝时不触碰存储
+        if (jdbc != null && Boolean.TRUE.equals(jdbc.queryForObject("""
+                SELECT EXISTS(SELECT 1 FROM project_line WHERE project_id=? AND line_id=? AND archived_at IS NOT NULL)
+                """, Boolean.class, project.toBytes(), line.toBytes()))) {
+            throw new LineArchivedException("已归档协作线不能发布");
+        }
         Sha256Digest sourceRootHash = resolveRevisionRoot(project, line, rev);
         Sha256Digest expectedRootHash = parseExpectedRootHash(request.expectedRootHash());
         if (expectedRootHash != null && !expectedRootHash.equals(sourceRootHash)) {
@@ -378,6 +397,11 @@ public class DocServiceImpl implements DocService {
         ProjectAccessGuard accessGuard = accessGuardProvider.getIfAvailable();
         if (accessGuard != null) {
             accessGuard.authorize(projectId, actorId, action);
+        }
+        if (jdbc != null && !Boolean.TRUE.equals(jdbc.queryForObject(
+                "SELECT EXISTS(SELECT 1 FROM project WHERE id = ? AND state = 'ACTIVE')",
+                Boolean.class, projectId.toBytes()))) {
+            throw new ProjectArchivedException("归档期间成员站暂停访问和发布");
         }
     }
 

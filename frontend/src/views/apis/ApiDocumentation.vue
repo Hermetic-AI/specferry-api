@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { useDefinitionDrafts } from '@/stores/definitionDrafts'
 import { computed, ref, watch, nextTick } from 'vue'
 import { renderDescription } from '@/utils/docMarkdown'
 import DescriptionEditor from '@/components/domain/DescriptionEditor.vue'
@@ -86,18 +87,50 @@ const content = computed(() =>
     : doc.value,
 )
 const notes = ref<string[][]>([])
-let actions: ReturnType<typeof onlineActions> | undefined
-watch(
-  [() => props.item.id, editable],
-  () => {
-    sample.value = ''
-    actions = editable.value && team.value ? onlineActions() : undefined
-    draft.value = editable.value ? draftFrom(props.item, doc.value) : undefined
-    if (draft.value && httpMethods.includes(draft.value.method)) matchPath(draft.value)
-    notes.value = content.value.sections.map((section) => section.fields.map((f) => f.description))
-  },
-  { immediate: true },
-)
+const drafts = useDefinitionDrafts()
+const key = drafts.key(props.item.id)
+const base = ref('')
+const digest = ref<string>()
+const saveError = ref('')
+const currentDigest = computed(() => team.value && props.item.id
+  ? source.findOnlineById(props.item.id)?.digest : undefined)
+const conflict = computed(() => team.value && digest.value !== currentDigest.value)
+function state() {
+  if (!draft.value) return
+  return { draft: draft.value, notes: notes.value, sample: sample.value, target: target.value, code: code.value }
+}
+function load(reset = false) {
+  if (reset) drafts.entries.delete(key)
+  const saved = drafts.entries.get(key)
+  sample.value = saved?.state.sample ?? ''
+  target.value = saved?.state.target ?? 'response'
+  code.value = saved?.state.code ?? '200'
+  saveError.value = saved?.error ?? ''
+  draft.value = editable.value ? saved?.state.draft ?? draftFrom(props.item, doc.value) : undefined
+  if (!saved && draft.value && httpMethods.includes(draft.value.method)) matchPath(draft.value)
+  notes.value = saved?.state.notes ?? content.value.sections.map(section => section.fields.map(f => f.description))
+  base.value = saved?.base ?? JSON.stringify(state() ?? null)
+  digest.value = saved ? saved.digest : currentDigest.value
+}
+watch(editable, () => load(), {immediate:true})
+watch([state, saveError, digest], () => {
+  const value = state()
+  if (!value || !props.item.id || key !== drafts.key(props.item.id)) return
+  if (base.value === JSON.stringify(value) && !saveError.value) drafts.entries.delete(key)
+  else drafts.entries.set(key, { id: props.item.id, scope: drafts.scope, state:value,
+    base:base.value, digest:digest.value, error:saveError.value })
+}, {deep:true})
+watch(currentDigest, () => {
+  if (!writing.value && !drafts.entries.has(key)) load()
+})
+async function refresh() {
+  await source.refreshOnline()
+  saveError.value = source.onlineError.value || (conflict.value ? '项目定义已经变化，请核对后再保存。' : '已重新读取，可以重试保存。')
+}
+function acceptVersion() {
+  digest.value = currentDigest.value
+  saveError.value = '已选择以当前版本为基础。请检查草稿，确认后再保存。'
+}
 
 function addSample() {
   if (!draft.value) return
@@ -132,7 +165,10 @@ async function save() {
   const item = props.item
   const changes = draft.value
   const error = prepareDraft(changes)
-  if (error) return ui.toast(error)
+  if (error) {
+    saveError.value = error
+    return
+  }
   for (const [i, section] of content.value.sections.entries()) {
     const keys = fieldKeys(section)
     section.fields.forEach((field, j) => {
@@ -142,8 +178,18 @@ async function save() {
     })
   }
   if (team.value) {
-    if (!item.id || !(await actions?.saveDocumentation(item.id, changes))) return
-    if (props.item.id !== item.id) return
+    if (!item.id || conflict.value) return
+    const submitted = JSON.stringify(state())
+    if (!(await onlineActions().saveDocumentation(item.id, changes))) {
+      saveError.value = (ui.message || '未能确认保存结果') + '。草稿仍在当前窗口，请重新读取后核对。'
+      return
+    }
+    if (submitted !== JSON.stringify(state())) {
+      saveError.value = '保存期间有新的输入，请核对后再次保存。'
+      return
+    }
+    drafts.entries.delete(key)
+    if (editor.item().id !== item.id || drafts.key(item.id) !== key) return
   } else {
     const previousMethod = item.m
     applyLocalDocumentation(item, changes, doc.value)
@@ -151,25 +197,37 @@ async function save() {
     if (previousMethod !== item.m) editor.setMethod(item.m)
     editor.edit()
     editor.save()
+    drafts.entries.delete(key)
   }
+  draft.value = undefined
   emit('saved')
 }
 </script>
 <template>
   <div class="apiDocumentation">
     <div v-if="editable" class="saveBar">
-      <span>编辑接口</span>
+      <span>{{ team ? '团队定义 · 不提交调试值和凭据' : '编辑接口 · 本机' }}</span>
+      <button v-if="drafts.entries.has(key)" class="link" :disabled="writing" @click="load(true)">丢弃草稿</button>
       <button
         type="button"
         class="btn primary"
         data-save-document
-        :disabled="writing || uploading"
+        :disabled="writing || uploading || conflict"
         @click="save"
       >
         {{ writing ? '保存中…' : '保存文档' }}
       </button>
     </div>
     <div v-else-if="editing" class="saveBar">当前账号没有文档编辑权限</div>
+    <div v-if="editable && (saveError || conflict)" class="notice" role="alert">
+      {{ saveError }}
+      <button v-if="team" class="link" :disabled="writing" @click="refresh">重新读取项目</button>
+      <template v-if="conflict && currentDigest">
+        <p>团队版本已更新。草稿中的定义会覆盖同名字段，请先对照最新内容。</p>
+        <details><summary>查看团队当前定义</summary><DocReader :doc="doc" /></details>
+        <button class="link" @click="acceptVersion">已核对，保留草稿继续编辑</button>
+      </template>
+    </div>
     <DocReader :doc="content" :key="item.id">
       <template v-if="draft" #heading>
         <label
@@ -243,7 +301,7 @@ async function save() {
           </div>
         </div>
         <p class="help">在路径中使用 {id} 自动添加路径参数。请求头的值可在调试页填写。</p>
-        <details v-if="httpMethods.includes(draft.method)" class="fromSample" ref="addBox">
+        <details v-if="httpMethods.includes(draft.method)" class="fromSample" ref="addBox" :open="!!sample">
           <summary>从 JSON 示例添加字段</summary>
           <div class="requestLine">
             <select v-model="target" aria-label="示例用途">

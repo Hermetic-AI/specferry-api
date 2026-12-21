@@ -26,7 +26,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * OpenAPI 双向转换的 P0 契约测试：双形态等价、round-trip 语义保持、损失清单、边界与确定性。
  *
  * <p>round-trip 语义等价的已知差异（非契约字段，docs/03 §3 只要求可表达字段等价）：
- * operationId、operation 级 security/servers/callbacks、pathItem 级 summary/description
+ * operation 级 servers/callbacks、pathItem 级 summary/description
  * 在导入时按损失清单丢弃；info.version 会原样保存与还原。
  */
 class OpenApiCodecTest {
@@ -96,8 +96,7 @@ class OpenApiCodecTest {
             assertThat(fromJson.folderCount()).isEqualTo(1);
             assertThat(fromJson.schemaCount()).isEqualTo(1);
             assertThat(fromJson.hasSettings()).isTrue();
-            // fixture 只丢 operationId，损失清单可精确匹配
-            assertThat(lossSignatures(fromJson)).containsExactly("warning|/paths/~1orders~1{id}/get|OPERATION_FIELDS_DROPPED");
+            assertThat(lossSignatures(fromJson)).isEmpty();
         }
 
         @Test
@@ -476,8 +475,7 @@ class OpenApiCodecTest {
             assertThat(get.get("summary").asText()).isEqualTo("查询订单");
             assertThat(get.get("description").asText()).isEqualTo("只允许本人查询。需要订单读取权限。");
             assertThat(get.get("tags")).isEqualTo(MAPPER.createArrayNode().add("orders"));
-            // 已知差异：operationId 在导入时作为损失丢弃
-            assertThat(get.has("operationId")).isFalse();
+            assertThat(get.get("operationId").asText()).isEqualTo("findOrder");
         }
 
         @Test
@@ -501,7 +499,7 @@ class OpenApiCodecTest {
 
             OpenApiImport second = OpenApiCodec.decode(reexported);
             assertThat(normalizedSignatures(second)).containsExactlyElementsOf(normalizedSignatures(first));
-            // 已知差异（operationId）在首轮导入时已按损失清单丢弃，重复扫描必须零新增损失（docs/03 §2.2）
+            // 重复扫描必须零新增损失（docs/03 §2.2）
             assertThat(second.losses()).isEmpty();
         }
     }
@@ -547,7 +545,7 @@ class OpenApiCodecTest {
         }
 
         @Test
-        void duplicatePathMethodReportsBlockedAndKeepsDeterministicWinner() {
+        void duplicatePathMethodRequiresExplicitChoice() {
             OpenApiImport imported = OpenApiCodec.decode(fixture("get-order.json"));
             IrObject operation = single(imported, ObjectKind.OPERATION);
             List<IrObject> objects = new ArrayList<>(imported.objects());
@@ -559,9 +557,8 @@ class OpenApiCodecTest {
             assertThat(exported.losses()).hasSize(1);
             assertThat(exported.losses().get(0).severity()).isEqualTo(ImportLoss.SEVERITY_BLOCKED);
             assertThat(exported.losses().get(0).reason()).isEqualTo("DUPLICATE_PATH_METHOD");
-            // 保留 orderKey 较小的原对象
-            assertThat(exported.losses().get(0).objectId()).isNotEqualTo(operation.id().value());
-            assertThat(exported.document().at("/paths/~1orders~1{id}/get").isObject()).isTrue();
+            assertThat(exported.conflicts().get(0).candidates()).hasSize(2);
+            assertThat(exported.document().at("/paths/~1orders~1{id}/get").isMissingNode()).isTrue();
         }
 
         @Test

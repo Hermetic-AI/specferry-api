@@ -1,8 +1,10 @@
 <script setup lang="ts">
-import {issue,resolveInputs,normalizeBindings,type Input,type Binding} from '@/utils/flow'
+import {debugScope,type DebugRange,issue,resolveInputs,normalizeBindings,type Input} from '@/utils/flow'
 import {defineAsyncComponent} from 'vue'
 const ScenarioCanvas=defineAsyncComponent(()=>import('./ScenarioCanvas.vue'))
-const canvasOpen=ref(false)
+import {traceFields,type FlowTrace} from './flowTrace'
+import type { StepFeedback } from './scenarioLayout'
+import WorkbenchDialog from '@/components/layout/WorkbenchDialog.vue'
 
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
@@ -12,6 +14,9 @@ import {
   useApis,
   useOnlineApis,
 } from '@/stores/apis'
+import { useDataSource } from '@/stores/dataSource'
+import { requestPrivacy } from '@/vars/requestPrivacy'
+import { planUnits, identityOf, targetOrigin, wireMethod, writes, type PlanStep, type RunUnit, type Retry } from './runPlan'
 import { useProject } from '@/stores/project'
 import { useSession } from '@/stores/session'
 import { useUi } from '@/stores/ui'
@@ -25,7 +30,7 @@ import { methodLabel } from '@/mocks/project'
 import RunConfirmDialog from '@/components/domain/RunConfirmDialog.vue'
 import JsonViewer from '@/components/domain/JsonViewer.vue'
 import { splitJsonParts, type JsonTextPart } from '@/utils/json'
-import { isPlaceholderSecretValue, maskText } from '@/vars/mask'
+import { isPlaceholderSecretValue } from '@/vars/mask'
 import { desktopApi } from '@/desktop'
 import { desktopSettings } from '@/desktop/settings'
 import type { DesktopMockHit, DesktopMockStatus } from '@/desktop/types'
@@ -36,13 +41,11 @@ import {
   createReportId,
   createRunId,
   dataDigestOf,
-  findMergeTarget,
   interfaceVersionOf,
   isSensitiveColumn,
   newDataRowId,
   nextAttemptFor,
   planDigestOf,
-  rowDigestOf,
   runRowIdentity,
   sensitiveValuesOfRow,
   shortRunId,
@@ -68,7 +71,14 @@ import {
 const TABS = ['集合运行', 'Mock 服务', '运行记录']
 
 const router = useRouter()
+const canvasPage = router.currentRoute.value.name === 'canvas'
+const runnerOpen = ref(false)
+function openRunner(tab:0|2){
+  project.view = tab
+  runnerOpen.value = true
+}
 const scope = scenarioScope()
+const source = useDataSource()
 const apis = scope ? useOnlineApis() : useApis()
 const project = useProject()
 const session = useSession()
@@ -92,7 +102,6 @@ const OUTCOME_LABEL: Record<RunOutcome, string> = {
   notRun: '未执行',
   simulated: '模拟通过',
 }
-const WRITE_METHODS = ['POST', 'PUT', 'PATCH', 'DELETE']
 const execLabel = computed(() => MODE_LABEL[apis.execMode] ?? apis.execMode)
 
 /** 接口方法 → 执行引擎协议种类（D03 统一支持表校验用） */
@@ -135,7 +144,6 @@ const activeSteps = computed<ScStepView[]>(() => {
   const sc = scenarios.active
   if (!sc) return []
   return sc.steps
-    .filter((s) => s.enabled !== false)
     .map((s, i) => {
       const idx = apis.items.findIndex((a) => a.id === s.apiId)
       const x = idx >= 0 ? apis.items[idx] : undefined
@@ -148,7 +156,7 @@ const activeSteps = computed<ScStepView[]>(() => {
         method: x?.m ?? '',
         label: s.script || '',
       }
-    })
+    }).filter((_,i)=>sc.steps[i]?.enabled!==false)
 })
 
 /** 勾选项共享到 apis store（场景侧栏可载入场景步骤，A07） */
@@ -157,6 +165,8 @@ const selected = computed({
   set: (v) => (apis.runnerSelected = v),
 })
 const running = ref(false)
+const runningTotal = ref(0)
+const runningContext = ref<{modeLabel:string; envName:string}>()
 const stopRequested = ref(false)
 
 /* ---------------- 数据文件（CSV / JSON，可粘贴 / 编辑） ---------------- */
@@ -210,6 +220,7 @@ function parseCsvText(text: string): { headers: string[]; rows: Record<string, s
       row = []
     } else cell += ch
   }
+  if (inQ) return { headers: [], rows: [], error: 'CSV 引号未闭合' }
   if (cell.length || row.length) {
     row.push(cell)
     if (row.some((c) => c.trim() !== '')) lines.push(row)
@@ -231,8 +242,8 @@ function parseJsonData(text: string): { headers: string[]; rows: Record<string, 
   let parsed: unknown
   try {
     parsed = JSON.parse(text.replace(/^\uFEFF/, '')) as unknown
-  } catch (err) {
-    return { headers: [], rows: [], error: 'JSON 解析失败：' + (err instanceof Error ? err.message : String(err)) }
+  } catch {
+    return { headers: [], rows: [], error: 'JSON 解析失败，请检查格式' }
   }
   if (!Array.isArray(parsed)) return { headers: [], rows: [], error: 'JSON 数据文件需为对象数组（如 [{"id":1}]）' }
   const headers: string[] = []
@@ -256,22 +267,27 @@ function parseJsonData(text: string): { headers: string[]; rows: Record<string, 
   return { headers, rows }
 }
 
+let dataRead = 0
 async function onDataFile(ev: Event): Promise<void> {
   const input = ev.target as HTMLInputElement
   const f = input.files?.[0]
   if (!f) return
+  const read = ++dataRead
+  input.value = ''
+  dataFileName.value = f.name
+  dataError.value = '正在读取数据文件'
   let text = ''
   try {
     text = await f.text()
+    if (read !== dataRead) return
   } catch (err) {
+    if (read !== dataRead) return
     dataError.value = '读取文件失败：' + (err instanceof Error ? err.message : String(err))
     input.value = ''
     return
   }
   const isJson = /\.json$/i.test(f.name)
   const res = isJson ? parseJsonData(text) : parseCsvText(text)
-  dataFileName.value = f.name
-  input.value = ''
   applyParsedData(res, `数据文件「${f.name}」`)
 }
 
@@ -295,6 +311,7 @@ function applyParsedData(
 
 /** 粘贴导入 CSV / JSON 数据（自动识别） */
 function importPastedData(): void {
+  dataRead++
   const text = pasteText.value.trim()
   if (!text) {
     dataError.value = '请先粘贴 CSV 或 JSON 数据'
@@ -312,6 +329,8 @@ function importPastedData(): void {
 
 /** 新增空数据行（保留当前列结构） */
 function addDataRow(): void {
+  if (dataError.value) return
+  dataFileName.value ||= '手工输入'
   if (!dataHeaders.value.length) dataHeaders.value = ['value']
   const values: Record<string, string> = {}
   for (const h of dataHeaders.value) values[h] = ''
@@ -332,6 +351,7 @@ function removeDataRow(i: number): void {
 }
 
 function clearData(): void {
+  dataRead++
   dataFileName.value = ''
   dataHeaders.value = []
   dataRows.value = []
@@ -387,7 +407,35 @@ function reportOutcomeLabel(r: RunRow): string {
 }
 /** 运行中实时进度行（仅 UI 进度展示；最终结果以报告为准） */
 const liveRows = ref<RunRow[]>([])
-const feedback=ref<Record<string,string>>({})
+const feedback = ref<Record<string,StepFeedback>>({})
+const traces = ref<FlowTrace[]>([])
+const runSummary = ref('')
+const breaks = ref<string[]>([])
+const paused = ref('')
+let releasePause: ((step:boolean)=>void) | undefined
+function resume(step:boolean) { releasePause?.(step) }
+function waitForResume(id:string,signal:AbortSignal) {
+  return new Promise<boolean>((resolve)=>{
+    const abort = () => finish(false)
+    function finish(single:boolean) {
+      signal.removeEventListener('abort',abort)
+      paused.value=''
+      releasePause=undefined
+      resolve(single)
+    }
+    paused.value=id
+    releasePause=finish
+    if(signal.aborted) abort()
+    else signal.addEventListener('abort',abort,{once:true})
+  })
+}
+watch(() => scenarios.active?.id, () => {
+  feedback.value = {}
+  traces.value = []
+  breaks.value = []
+  liveRows.value = []
+  runSummary.value = ''
+})
 let controller: AbortController | null = null
 
 /** 可运行接口（HTTP 方法含 HEAD/OPTIONS；WS/MCP/A2A 由单独协议流程覆盖） */
@@ -556,8 +604,7 @@ onMounted(() => {
     // 恢复了已保存的报告：显式告知来源，由用户决定是否清除（P1·04）
     restoredNotice.value = true
   }
-  if (router.currentRoute.value.query.canvas === '1') {
-    canvasOpen.value = true
+  if (canvasPage) {
     runKind.value = 'scenario'
     project.view = 0
   }
@@ -616,19 +663,6 @@ function selectNone(): void {
 /** 运行前确认（F05）：列出执行位置 / 环境 / 写操作，确认后才真正发请求 */
 const pendingList = computed(() => runnable.value.filter((r) => selected.value.has(r.i)))
 
-interface PlanStep {
-  bindings?:Binding[]
-  key: string
-  stepNo: number
-  /** 计划内 0 起的步骤位置（报告行身份 / 仅重跑失败步骤用） */
-  stepIndex: number
-  idx: number
-  apiId: string
-  name: string
-  method: string
-  label: string
-}
-
 const planSteps = computed<PlanStep[]>(() => {
   if (runKind.value === 'scenario') {
     return activeSteps.value.map((s, k) => ({
@@ -640,39 +674,39 @@ const planSteps = computed<PlanStep[]>(() => {
       apiId: s.apiId,
       name: s.name,
       method: s.method,
+      wireMethod: wireMethod(s.method, apis.cfgAt(s.idx).transport),
       label: s.label,
     }))
   }
   return pendingList.value.map(({ x, i }, k) => ({
-    key: 'col-' + (x.id || i) + '-' + k,
+    key: 'col-' + x.id,
     stepNo: k + 1,
     stepIndex: k,
     idx: i,
     apiId: x.id ?? '',
     name: x.name,
     method: x.m,
+    wireMethod: wireMethod(x.m, apis.cfgAt(i).transport),
     label: '',
   }))
 })
 
 const stepCount = computed(() => planSteps.value.length)
-const dataCount = computed(() => Math.max(1, dataRows.value.length))
+const dataCount = computed(() => dataError.value ? 0 : dataFileName.value || dataRows.value.length ? selectedDataRows.value.size : 1)
 const iterCount = computed(() => Math.max(1, Math.floor(Number(iterations.value)) || 1))
 const totalRequests = computed(() => stepCount.value * dataCount.value * iterCount.value)
 
 const currentEnvName = computed(() => project.envs[project.envIndex ?? 0]?.name ?? '未选择')
+const displayContext = computed(() => (running.value ? runningContext.value :
+  project.view === 2 ? lastReport.value : undefined) ??
+  { modeLabel: execLabel.value, envName: currentEnvName.value })
 /** 未配置时传空串：由确认框统一显示占位并按「变量未解析」提示 */
 const currentBaseUrl = computed(() => project.envVar('baseUrl') || '')
 
-const confirmItems = computed<[number, string, string][]>(() =>
-  planSteps.value.map((s) => [s.idx, s.method, s.name] as [number, string, string]),
-)
-
 /** D03：测试入口统一校验「执行模式 × 协议」支持表（与下拉 / 单请求 / 批量共用） */
-const planProtocolIssues = computed(() => {
-  const mode = apis.execMode
+function protocolIssues(plan:PlanStep[], mode = apis.execMode) {
   const out: Array<{ stepNo: number; name: string; method: string; reason: string }> = []
-  for (const s of planSteps.value) {
+  for (const s of plan) {
     if (s.idx < 0) continue
     const support = execModeSupport(kindOfMethod(s.method), mode)
     if (!support.supported) {
@@ -685,7 +719,8 @@ const planProtocolIssues = computed(() => {
     }
   }
   return out
-})
+}
+const planProtocolIssues = computed(()=>protocolIssues(planSteps.value))
 
 const execModeOptions = computed(() =>
   EXEC_MODES.map((m) => {
@@ -705,74 +740,191 @@ const execModeOptions = computed(() =>
 )
 
 const planWriteSteps = computed(() =>
-  planSteps.value.filter((s) => WRITE_METHODS.includes(s.method.toUpperCase())),
+  planSteps.value.filter(writes),
 )
 
 /** 运行前统一校验：协议支持表 + 写操作显式选择；返回阻止原因（null = 可运行） */
-function runBlockReason(): string | null {
+function validateFlow(plan:PlanStep[]) {
+  const ids=new Set(plan.map(s=>s.key))
+  const steps=scenarios.active?.steps??[]
+  return issue(steps.map(s=>ids.has(s.id)?s:{...s,enabled:false}),s=>apis.items.find(a=>a.id===s.apiId)?.url)
+}
+function runBlockReason(plan:PlanStep[]): string | null {
+  const unsupported=protocolIssues(plan)
+  const writeSteps = plan.filter(writes)
+  if(canvasPage && plan.some(s=>breaks.value.includes(s.key)) && Number(concurrency.value)>1)
+    return '使用断点时请将并发度设为 1'
   if(runKind.value==='scenario'){
-    const problem=issue(scenarios.active?.steps??[])
+    const problem=validateFlow(plan)
     if(problem)return problem
   }
-  if (planProtocolIssues.value.length) {
-    const first = planProtocolIssues.value[0]!
-    const more = planProtocolIssues.value.length > 1 ? ` 等 ${planProtocolIssues.value.length} 个步骤` : ''
+  if (unsupported.length) {
+    const first = unsupported[0]!
+    const more = unsupported.length > 1 ? ` 等 ${unsupported.length} 个步骤` : ''
     return `步骤「${first.name}」（${first.method}）${more}：${first.reason}`
   }
-  if (planWriteSteps.value.length && !allowWriteOps.value) {
-    return `计划包含 ${planWriteSteps.value.length} 个写操作（${planWriteSteps.value
-      .map((s) => `${s.method} ${s.name}`)
-      .join('、')}）：请先勾选「允许执行写操作」后再运行`
+  if (writeSteps.length && !allowWriteOps.value) {
+    return '计划包含 ' + writeSteps.length + ' 个写操作（' + writeSteps.map(s => s.wireMethod + ' ' + s.name).join('、') +
+      '）：请先勾选「允许执行写操作」后再运行'
   }
   return null
 }
 
-const confirmNotes = computed<string[]>(() => {
+function confirmNotes(plan:PlanStep[],partial:boolean) {
   const notes: string[] = []
-  if(planSteps.value.some(s=>s.bindings?.length))notes.push('本场景使用上游响应传参或条件判断，实际发送数量及参数按运行结果确定。')
-  const missing = planSteps.value.filter((s) => s.idx < 0).length
+  if (apis.execMode !== 'sim') notes.push('批量 HTTP 和 SSE 每步只发送一次，不自动跟随跳转或重试认证。')
+  if(partial)notes.push('局部调试将按原顺序运行下列步骤，包括必需的上游映射和条件来源。')
+  if(plan.some(s=>breaks.value.includes(s.key)))notes.push('已设置断点，到达对应步骤前将暂停。')
+  if(plan.some(s=>s.bindings?.length))notes.push('本场景使用上游响应传参或条件判断，实际发送数量及参数按运行结果确定。')
+  const missing = plan.filter((s) => s.idx < 0).length
   if (missing) notes.push(`${missing} 个步骤关联的接口已删除，将跳过并标记`)
   if (dataRows.value.length)
     notes.push(`数据文件「${dataFileName.value || '本地数据'}」共 ${dataRows.value.length} 行，迭代 ${iterCount.value} 次`)
   else if (iterCount.value > 1) notes.push(`无数据文件，重复迭代 ${iterCount.value} 次（每次独立运行变量）`)
-  if (planWriteSteps.value.length) notes.push(`包含 ${planWriteSteps.value.length} 个写操作（已显式允许）`)
-  if (Math.max(1, Math.floor(Number(concurrency.value)) || 1) > 1)
-    notes.push(`有限并发度 ${Math.max(1, Math.floor(Number(concurrency.value)) || 1)}（数据行 / 迭代之间并发，行内步骤仍顺序）`)
   if (apis.execMode === 'sim')
     notes.push('当前为模拟执行：零真实网络流量，结果标注为模拟通过，不记为真实通过')
   return notes
-})
+}
 
-function requestRun(): void {
-  if (running.value) return
-  if (!project.guard('runtest')) return
-  if (!stepCount.value) {
-    ui.toast(runKind.value === 'scenario' ? '当前场景没有启用的步骤' : '请先勾选要运行的接口')
+function debugRun(id:string,mode:DebugRange){
+  requestRun(debugScope(scenarios.active?.steps??[],id,mode))
+}
+function preparePlan(ids?: Set<string>, retry?: Retry) {
+  const parent = retry?.parent
+  const isScenario = runKind.value === 'scenario'
+  const sc = isScenario ? scenarios.active : null
+  const range = parent?.debugStepIds ? new Set(parent.debugStepIds) : ids
+  const fullPlan = planSteps.value.filter(s => !range || range.has(s.key))
+  const iters = iterCount.value
+  const planDigest = planDigestOf(fullPlan, iters)
+  if (parent) {
+    if (parent.scenarioId !== sc?.id || !parent.stepIds ||
+        parent.iterations !== iters || parent.stepIds.length !== fullPlan.length ||
+        fullPlan.some(s => !parent.stepIds?.includes(s.key) || s.idx < 0 ||
+          !Object.hasOwn(parent.apiVersions, s.apiId)) ||
+        (parent.debugStepIds && parent.planDigest !== planDigest)) {
+      ui.toast('原步骤或迭代已变化，请重新选择运行范围')
+      return
+    }
+    if (retry?.failed && fullPlan.some(s => s.bindings?.length)) {
+      ui.toast('有上下游依赖，请运行完整场景以重新获取参数')
+      return
+    }
+  }
+  if (fullPlan.some(s => !s.apiId || !s.key) || new Set(fullPlan.map(s => s.key)).size !== fullPlan.length) {
+    ui.toast('缺少唯一的步骤或接口标识，请重新选择')
     return
   }
-  const block = runBlockReason()
+  if (!fullPlan.length) {
+    ui.toast(isScenario ? '当前场景没有启用的步骤' : '请先勾选要运行的接口')
+    return
+  }
+  if (dataError.value || !dataCount.value) {
+    ui.toast(dataError.value || '请至少选择一行数据或清除数据文件')
+    return
+  }
+  const envIdx = project.envIndex ?? 0
+  const envId = project.envs[envIdx]?.id ?? ''
+  const dataList = dataRows.value.map(r => ({ id:r.id, values:{ ...r.values } }))
+  const selection = planUnits(fullPlan, dataList, selectedDataRows.value, iters, (step, vars) => ({
+    url: apis.buildUrlAt(step.idx, vars, envIdx),
+    fixed: /^[a-z]+:\/\//i.test(apis.items[step.idx]?.url ?? ''),
+  }), retry)
+  if (!selection) {
+    ui.toast('原数据行或步骤已不存在，请重新选择')
+    return
+  }
+  const activeSet = new Set(selection.units.flatMap(u => u.steps))
+  const planned = fullPlan.filter(s => activeSet.has(s))
+  const block = runBlockReason(planned)
   if (block) {
+    if (canvasPage && !validateFlow(planned)) openRunner(0)
     ui.toast(block)
     return
   }
+  const apiVersions = Object.fromEntries(fullPlan.map(s => [s.apiId, apiVersionOf(apis.items[s.idx])]))
+  const projectName = scope ? source.contextLabel.value :
+    [source.workspaceName.value || '本地集合', apis.collection.name].filter(Boolean).join(' / ')
+  const revision = scope ? source.onlineRev.value : undefined
+  const contextKey = currentSource()
+  const envName = currentEnvName.value
+  const mode = apis.execMode
+  const notes = confirmNotes(planned, !!range)
+  const rowIds = new Set(selection.rowIds)
+  if (planned.some(s => s.bindings?.length || apis.items[s.idx]?.pre))
+    notes.push('上游变量和脚本参数待解析。若实际主机或方法变化，将阻止发送并要求重新核对。')
+  if (selection.rowIds.length) {
+    const rows = dataList.flatMap((row, i) => rowIds.has(row.id) ? [i+1] : [])
+    notes.push('本次数据行：' + rows.join('、'))
+  }
+  const summary = [projectName, '变量环境 ' + envName, ...selection.groups.map(g =>
+    '实际目标 ' + g.origin + ' · ' + g.methods.join(' / ') + ' × ' + g.total)].join('；')
+  return {
+    ...selection, planned, fullPlan, parent, range, envIdx, envId, envName, iters,
+    dataDigest: dataDigestOf(dataHeaders.value, dataList.filter(r => rowIds.has(r.id))),
+    apiVersions, contextKey, revision, projectName, mode, summary, notes, planDigest,
+    baseUrl: targetOrigin(currentBaseUrl.value) || '未配置基址',
+    scenarioName: sc?.name, scenarioId: sc?.id, intervalMs: Math.max(0, sc?.intervalMs ?? 0),
+    stopOnError: !!sc && sc.stopOnError !== false,
+    assertStopNow: assertStop.value, allowWrite: allowWriteOps.value,
+    workers: Math.min(8, Math.max(1, Math.floor(Number(concurrency.value)) || 1)),
+    breakAt: new Set(breaks.value), dataList, headersSnapshot: [...dataHeaders.value],
+    frozenVersion: configVersion, dataVersion: currentDataDigest.value, selection: selectedRowKey(),
+  }
+}
+
+type RunPlan = NonNullable<ReturnType<typeof preparePlan>>
+
+function selectedRowKey() {
+  return JSON.stringify(dataRows.value.filter((_, i) => selectedDataRows.value.has(i)).map(r => r.id))
+}
+
+function currentSource() {
+  return scope
+    ? JSON.stringify([scenarioScope(), source.onlineContextKey.value, source.onlineRev.value, source.onlineRootHash.value])
+    : JSON.stringify([scenarioScope(), source.mode.value, source.workspaceRoot.value, source.workspaceActiveCollectionId.value])
+}
+
+function requestRun(ids?: Set<string>, retry?: Retry): void {
+  if (running.value || !project.guard('runtest')) return
+  if (scope !== scenarioScope() || (scope && !source.onlineSnapshot.value)) {
+    ui.toast('项目已切换或尚未加载，请重新打开运行设置')
+    return
+  }
+  const plan = preparePlan(ids, retry)
+  if (!plan) return
+  if (canvasPage) runnerOpen.value = false
   ui.openModal({
-    title: runKind.value === 'scenario' ? '确认运行场景' : '确认运行集合',
+    title: plan.scenarioId ? '确认运行场景' : '确认运行集合',
     component: RunConfirmDialog,
     props: {
-      list: confirmItems.value,
-      notes: confirmNotes.value,
-      envName: currentEnvName.value,
-      baseUrl: currentBaseUrl.value,
-      modeLabel: execLabel.value,
-      totalRequests: totalRequests.value,
-      scenarioName: runKind.value === 'scenario' ? (scenarios.active?.name ?? '') : '',
-      dataRows: dataRows.value.length,
-      iterations: iterCount.value,
-      concurrency: Math.max(1, Math.floor(Number(concurrency.value)) || 1),
-      simulated: apis.execMode === 'sim',
-      writeAllowed: allowWriteOps.value,
-      assertPolicy: assertStop.value ? '断言失败后立即停止' : '断言失败后继续执行',
-      onConfirm: (note?: string) => void runPlan(note ? { targetSummary: note } : {}),
+      groups: plan.groups,
+      projectName: plan.projectName,
+      notes: plan.notes,
+      envName: plan.envName,
+      baseUrl: plan.baseUrl,
+      mode: plan.mode,
+      modeLabel: MODE_LABEL[plan.mode],
+      totalRequests: plan.total,
+      scenarioName: plan.scenarioName,
+      dataRows: plan.rowIds.length,
+      iterations: plan.iters,
+      concurrency: plan.workers,
+      assertPolicy: plan.assertStopNow ? '断言失败后立即停止' : '断言失败后继续执行',
+      onConfirm: (mode: ExecMode) => {
+        if (running.value || !project.guard('runtest')) return
+        if (plan.contextKey !== currentSource() || plan.frozenVersion !== configVersion ||
+            plan.allowWrite !== allowWriteOps.value || plan.iters !== iterCount.value ||
+            plan.dataVersion !== currentDataDigest.value || plan.selection !== selectedRowKey() ||
+            plan.planDigest !== planDigestOf(planSteps.value.filter(s => !plan.range || plan.range.has(s.key)), plan.iters) ||
+            plan.envIdx !== (project.envIndex ?? 0) || plan.scenarioId !== (runKind.value === 'scenario' ? scenarios.active?.id : undefined) ||
+            plan.fullPlan.some(s => apiVersionOf(apis.items[s.idx]) !== plan.apiVersions[s.apiId]) ||
+            (mode !== plan.mode && mode !== 'sim') || protocolIssues(plan.planned, mode).length) {
+          ui.toast('运行计划已变更或不支持该模式，请重新确认')
+          return
+        }
+        void runPlan({ ...plan, mode })
+      },
     },
   })
 }
@@ -819,177 +971,44 @@ function sortReportRows(list: RunRow[]): RunRow[] {
   )
 }
 
-interface RunPlanOptions {
-  /** 仅重跑指定数据行下标（兼容旧入口） */
-  onlyRows?: Set<number>
-  /** 仅重跑指定数据行稳定 ID（整行重跑） */
-  onlyRowIds?: Set<string>
-  /** 仅重跑失败步骤：精确到 (iteration, dataRowId, stepIndex, apiId) 身份集合 */
-  onlyTargets?: Set<string>
-  /** 仅重跑指定接口 ID（兜底） */
-  onlySteps?: Set<string>
-  /** 运行前确认的实际目标摘要（P0·02：随确认回调传入，固化进新建报告） */
-  targetSummary?: string
-}
-
-/** 单次运行中的执行单元：每个 (迭代, 数据行) 独立变量表，互不污染；行内步骤共享 */
-interface RunUnit {
-  iteration: number
-  drIndex: number
-  dataRowId?: string
-  sharedRun: Record<string, string>
-  dataDigest?: string
-  steps: PlanStep[]
-}
-
-/**
- * 执行一轮（全量 / 数据行重跑 / 仅重跑失败步骤）：
- * - 每次运行生成不可变 runId，固化接口版本、数据摘要、环境、执行方式、迭代计划与时间
- * - 仅当条件完全相同且属于定向重跑时合并进已有报告；否则新建报告并关联上次运行（历史报告不变）
- * - 行记录来源 runId / 执行端 / 环境 / 数据行 ID / attempt / 状态；模拟结果记 simulated 而非 passed
- * - sim 模式只走执行层模拟器，零真实网络 / IPC 调用
- */
-async function runPlan(opts: RunPlanOptions = {}): Promise<void> {
-  if (running.value) return
-  // 用户主动发起新运行说明要继续工作，恢复跨刷新保存（P1·04 清除仅作用于清除后的停留期间）
+/** 只消费已确认范围。每次重跑生成关联报告，原报告不可变。 */
+async function runPlan(plan: RunPlan): Promise<void> {
+  const { fullPlan, parent, range, mode: snapMode, envIdx, envName, envId, iters, workers,
+    dataList, headersSnapshot, scenarioId, scenarioName, intervalMs, stopOnError,
+    assertStopNow, breakAt, apiVersions, planDigest, frozenVersion, units: activeUnits } = plan
   stateDisabled.value = false
-  const isRerun = !!(opts.onlyRows || opts.onlyRowIds || opts.onlyTargets || opts.onlySteps)
-  if (!isRerun && !project.guard('runtest')) return
-  const block = runBlockReason()
-  if (block) {
-    ui.toast(block)
-    return
-  }
-
-  // 启动时冻结计划 / 数据 / 环境 / 执行方式（运行中修改不影响本轮）
-  const fullPlan = planSteps.value.map((s) => ({ ...s }))
-  if((opts.onlySteps||opts.onlyTargets)&&fullPlan.some(s=>s.bindings?.length)){
-    ui.toast('有上下游依赖，请运行完整场景以重新获取参数')
-    return
-  }
-  const dataList = dataRows.value.map((r) => ({ id: r.id, values: { ...r.values } }))
-  const headersSnapshot = [...dataHeaders.value]
-  const dataIdxList = dataList.length
-    ? dataList
-        .map((_, i) => i)
-        .filter((i) => {
-          if (opts.onlyRows && !opts.onlyRows.has(i)) return false
-          if (opts.onlyRowIds && !opts.onlyRowIds.has(dataList[i]!.id)) return false
-          return true
-        })
-    : [0]
-  let scopeSteps = fullPlan
-  if (!opts.onlyTargets && opts.onlySteps) {
-    scopeSteps = fullPlan.filter((s) => opts.onlySteps!.has(s.apiId))
-  }
-  if (!scopeSteps.length || !dataIdxList.length) {
-    ui.toast(isRerun ? '没有可重跑的步骤 / 数据行' : '没有可执行的步骤')
-    return
-  }
-
   running.value = true
+  runningTotal.value = plan.total
   stopRequested.value = false
   liveRows.value = []
-  feedback.value={}
-  const snapMode = apis.execMode
-  const modeLabel = MODE_LABEL[snapMode] ?? snapMode
-  const envIdx = project.envIndex ?? 0
-  const envName = project.envs[envIdx]?.name ?? ''
-  const envId = project.envs[envIdx]?.id ?? ''
-  const snapKind = runKind.value
-  const sc = scenarios.active
-  const scenarioId = snapKind === 'scenario' ? (sc?.id ?? undefined) : undefined
-  const scenarioName = snapKind === 'scenario' ? (sc?.name ?? '') : undefined
-  const intervalMs = snapKind === 'scenario' ? Math.max(0, sc?.intervalMs ?? 0) : 0
-  const stopOnError = snapKind === 'scenario' ? sc?.stopOnError !== false : false
-  const assertStopNow = assertStop.value
-  const iters = iterCount.value
-  const workers = Math.min(8, Math.max(1, Math.floor(Number(concurrency.value)) || 1))
-  if (snapKind === 'scenario' && sc) {
-    scenarios.updateScenario(sc.id, { concurrency: workers, allowWrite: allowWriteOps.value })
+  feedback.value = {}
+  traces.value = []
+  runSummary.value = ''
+  let singleStep = false
+  const details = new WeakMap<RunUnit,ReturnType<typeof traceFields>>()
+  const modeLabel = MODE_LABEL[snapMode]
+  runningContext.value = { modeLabel, envName }
+  if (scenarioId) {
+    scenarios.updateScenario(scenarioId, { concurrency: workers, allowWrite: plan.allowWrite })
   }
   const startedAt = new Date().toISOString()
   controller = new AbortController()
   const signal = controller.signal
-
-  // 条件固化：接口版本 / 计划摘要 / 数据摘要 / 环境 / 执行方式
-  const apiVersions: Record<string, string> = {}
-  for (const s of fullPlan) {
-    apiVersions[s.apiId] = s.idx >= 0 ? apiVersionOf(apis.items[s.idx]) : 'missing'
-  }
-  const planDigest = planDigestOf(fullPlan, iters)
-  const dataDigestNow = dataDigestOf(headersSnapshot, dataList)
-  const frozenVersion = configVersion
-  let targetDrift = false
+  const dataDigestNow = plan.dataDigest
   const conditions: RunConditions = {
     configVersion: frozenVersion,
     apiVersions,
     interfaceVersion: interfaceVersionOf(apiVersions),
     planDigest,
     dataDigest: dataDigestNow,
-    dataRowCount: dataList.length,
-    envId,
-    envName,
-    mode: snapMode,
-    modeLabel,
-    executor: reportExecutorOf(snapMode, fullPlan),
-    iterations: iters,
-    scenarioId,
-    scenarioName,
+    dataRowCount: plan.rowIds.length,
+    envId, envName, mode: snapMode, modeLabel,
+    executor: reportExecutorOf(snapMode, plan.planned),
+    iterations: iters, scenarioId, scenarioName,
   }
-  let conditionKey = conditionKeyOf(conditions)
-  const parent = lastReport.value
-  // 只能补回发起重跑的那份报告，不能覆盖历史中其他碰巧条件相同的报告。
-  const mergeTarget = findMergeTarget(isRerun && parent ? [parent] : [], conditionKey)
-  let prevReport = mergeTarget.index >= 0 ? parent : null
-  const prevRows = prevReport?.rows ?? []
+  const conditionKey = conditionKeyOf(conditions)
   const runId = createRunId()
-
-
-  // 前次同一身份的 attempt（同条件重跑递增，条件不同则新报告从 1 开始）
-  const prevByIdentity = new Map<string, RunRow>()
-  for (const r of prevRows) {
-    const id = runRowIdentity(r)
-    const old = prevByIdentity.get(id)
-    if (!old || (r.attempt ?? 0) >= (old.attempt ?? 0)) prevByIdentity.set(id, r)
-  }
-
-  // 执行单元：每次迭代 × 数据行各自独立变量表（数据行覆盖为最高优先级运行变量）
-  const units: RunUnit[] = []
-  for (let it = 0; it < iters; it += 1) {
-    for (const dr of dataIdxList) {
-      const dataRow = dataList.length ? dataList[dr] : undefined
-      units.push({
-        iteration: it,
-        drIndex: dr,
-        dataRowId: dataRow?.id,
-        sharedRun: dataRow ? { ...dataRow.values } : {},
-        dataDigest: dataRow ? rowDigestOf(dataRow.id, dataRow.values) : undefined,
-        steps: [],
-      })
-    }
-  }
-  const identityOf = (it: number, dataRowId: string | undefined, step: PlanStep): string =>
-    runRowIdentity({
-      apiId: step.apiId,
-      iteration: it,
-      dataRowId,
-      stepIndex: step.stepIndex,
-    })
-  for (const u of units) {
-    u.steps = scopeSteps.filter((step) => {
-      if (opts.onlyTargets) return opts.onlyTargets.has(identityOf(u.iteration, u.dataRowId, step))
-      if (opts.onlySteps) return opts.onlySteps.has(step.apiId)
-      return true
-    })
-  }
-  const activeUnits = units.filter((u) => u.steps.length)
-  if (!activeUnits.length) {
-    running.value = false
-    controller = null
-    ui.toast('没有可重跑的目标（计划或数据行可能已变更）')
-    return
-  }
+  const prevByIdentity = new Map(parent?.rows.map(r => [runRowIdentity(r), r]))
   const plannedIdentities: Array<{ identity: string; unit: RunUnit; step: PlanStep }> = []
   for (const unit of activeUnits) {
     for (const step of unit.steps) {
@@ -1017,8 +1036,10 @@ async function runPlan(opts: RunPlanOptions = {}): Promise<void> {
       apiId: step.apiId,
       apiVersion: apiVersions[step.apiId] ?? 'missing',
       name: step.name,
-      method: step.method,
+      method: step.wireMethod,
       stepLabel: step.label,
+      stepId: step.key,
+      url: unit.origins.get(step.key),
       stepIndex: step.stepIndex,
       iteration: unit.iteration,
       dataRow: dataList.length ? unit.drIndex : undefined,
@@ -1058,6 +1079,7 @@ async function runPlan(opts: RunPlanOptions = {}): Promise<void> {
           iteration: unit.iteration,
           dataRowId: unit.dataRowId,
           stepIndex: step.stepIndex,
+          stepId: step.key,
         })
       : 1
     const rowStartedAt = new Date().toISOString()
@@ -1073,26 +1095,38 @@ async function runPlan(opts: RunPlanOptions = {}): Promise<void> {
       })
     }
     const x = apis.items[step.idx]
-    if(!x||(x.id??'')!==step.apiId||x.m!==step.method)return makeBaseRow(unit,step,attempt,{notSent:true,preFailed:true,error:'接口已变化，请重新运行'})
+    const changed = () => currentSource() !== plan.contextKey || (project.envs[envIdx]?.id ?? '') !== envId ||
+      apis.items[step.idx]?.id !== step.apiId || apiVersionOf(apis.items[step.idx]) !== apiVersions[step.apiId]
+    if (!x || changed()) return makeBaseRow(unit, step, attempt, {
+      notSent:true, preFailed:true, error:'项目、环境或接口已变化，请重新确认',
+    })
     const outputs=results.get(unit)??new Map<string,unknown>()
     results.set(unit,outputs)
     let flowInputs:Input[]
+    const rawInputs: string[] = []
     try{
-      const inputs=resolveInputs(step.bindings??[],outputs)
+      const inputs=resolveInputs(step.bindings??[],outputs,rawInputs)
       if(!inputs)return makeBaseRow(unit,step,attempt,{outcome:'skipped',skipped:true,notSent:true,statusText:'条件不满足'})
       flowInputs=inputs
     }catch(e){
       return makeBaseRow(unit,step,attempt,{notSent:true,preFailed:true,statusText:'取值失败',error:(e as Error).message})
     }
-    const kind = kindOfMethod(x?.m ?? step.method)
+    const kind = kindOfMethod(step.method)
     const dataRow = dataList.length ? dataList[unit.drIndex] : undefined
     const scopedSecrets = apis.secretValuesAt(step.idx,unit.sharedRun,envIdx)
     const rowSecrets = dataRow
       ? [...secretValues.value, ...scopedSecrets, ...sensitiveValuesOfRow(headersSnapshot, dataRow.values)]
       : [...secretValues.value,...scopedSecrets]
     // sim 模式：snapMode === 'sim' 由 runOnce → execute 在协议分支前短路到模拟器，零网络 / IPC
-    rowSecrets.push(...flowInputs.map(input=>String(input.value)))
+    rowSecrets.push(...rawInputs,...flowInputs.map(input=>String(input.value)))
     const outcomeRes = await apis.runOnce(step.idx, {
+      checkPlan: req => {
+        if (changed() || signal.aborted) return '计划已变化或取消，请重新确认'
+        if (snapMode === 'sim') return
+        const origin = unit.origins.get(step.key)
+        if (req.method !== step.wireMethod || !origin || origin !== targetOrigin(req.url, step.method))
+          return '方法或目标主机变化，已阻止发送，请核对目标并重新确认'
+      },
       flowInputs,
       mode: snapMode,
       kind,
@@ -1101,13 +1135,10 @@ async function runPlan(opts: RunPlanOptions = {}): Promise<void> {
       signal,
       onFrame: () => undefined,
     })
-    // Unicode 模式仅匹配未配对的代理项，避免编码异常打断报告生成。
-    const secrets = rowSecrets.flatMap(s => [s, encodeURIComponent(s.replace(/[\uD800-\uDFFF]/gu, '\uFFFD'))])
-    const mask = (text:string) => maskText(text,secrets)
+    const mask = requestPrivacy(outcomeRes.request, rowSecrets, undefined, outcomeRes.result).text
     const sent = outcomeRes.request?.url
-    if (snapMode !== 'sim' && !outcomeRes.notSent &&
-        (!sent || sent !== apis.buildUrlAt(step.idx, dataRow?.values, envIdx))) targetDrift = true
     const r = outcomeRes.result
+    if(canvasPage)details.set(unit,traceFields(outcomeRes.request?.body,r.body,flowInputs,unit.sharedRun))
     const assertions = outcomeRes.assertions ?? []
     const notSent = !!outcomeRes.notSent
     const preFailed = !!outcomeRes.preFailed
@@ -1117,7 +1148,7 @@ async function runPlan(opts: RunPlanOptions = {}): Promise<void> {
       mode: snapMode,
       ok: !!r.ok,
       status: r.status,
-      method: x?.m ?? step.method,
+      method: step.method,
       notSent,
       preFailed,
       skipped: false,
@@ -1139,9 +1170,9 @@ async function runPlan(opts: RunPlanOptions = {}): Promise<void> {
         : (r.statusText ?? '')
     // 冻结执行上下文（W07 共用构造器；批量行固化迭代 / 数据行 ID / 摘要）
     const execCtx = createExecContext({
-      apiId: x?.id ?? step.apiId,
-      apiName: x?.name ?? step.name,
-      apiMethod: x?.m ?? step.method,
+      apiId: step.apiId,
+      apiName: step.name,
+      apiMethod: step.wireMethod,
       apiIndex: step.idx,
       envId,
       envName,
@@ -1149,19 +1180,14 @@ async function runPlan(opts: RunPlanOptions = {}): Promise<void> {
       mode: snapMode,
       executor: resolveExecutor(snapMode, kind),
       kind,
-      maskedUrl: flowInputs.some(b=>b.target==='query'||b.target==='path')?'[已隐藏流程参数]':mask(apis.maskRequestUrl(sent || x?.url || '',step.idx,unit.sharedRun,envIdx)),
-      apiVersion: apiVersionOf(x),
+      maskedUrl: flowInputs.some(b=>b.target==='query'||b.target==='path')?'[已隐藏流程参数]':mask(outcomeRes.maskedUrl ?? apis.maskRequestUrl(sent || x?.url || '',step.idx,unit.sharedRun,envIdx)),
+      apiVersion: apiVersions[step.apiId],
       iteration: unit.iteration,
       dataRowId: unit.dataRowId,
       dataDigest: unit.dataDigest ?? dataDigestNow,
       startedAt: rowStartedAt,
     })
     return makeBaseRow(unit, step, attempt, {
-      idx: step.idx,
-      apiId: x?.id ?? step.apiId,
-      apiVersion: execCtx.apiVersion ?? apiVersionOf(x),
-      name: x?.name ?? step.name,
-      method: x?.m ?? step.method,
       url: execCtx.maskedUrl,
       outcome: outcomeKind,
       pass,
@@ -1208,8 +1234,28 @@ async function runPlan(opts: RunPlanOptions = {}): Promise<void> {
         if (stopRequested.value || haltReason) return
         const step = unit.steps[si]!
         const identityKey = identityOf(unit.iteration, unit.dataRowId, step)
+        if(canvasPage && (singleStep||breakAt.has(step.key))){
+          feedback.value[step.key]={outcome:'running',label:'已暂停'}
+          singleStep=await waitForResume(step.key,signal)
+          if(signal.aborted||stopRequested.value)return
+        }
+        if (canvasPage) feedback.value[step.key] = { outcome:'running', label:'运行中' }
+        details.delete(unit)
         const row = await runStep(unit, step)
-        feedback.value[step.key]=OUTCOME_LABEL[row.outcome]+' '+row.elapsed+'ms'
+        if(canvasPage){
+          traces.value.push({
+            id:step.key,row,label:OUTCOME_LABEL[row.outcome],
+            ...(details.get(unit)??{request:[],response:[],variables:[]}),
+          })
+          if(traces.value.length>500)traces.value.shift()
+        }
+        if (canvasPage) feedback.value[step.key] = {
+          outcome: row.outcome,
+          assertions:row.assertions.length,
+          label: row.outcome === 'passed' && row.status
+            ? '✓ ' + row.status + ' · ' + row.elapsed + 'ms'
+            : (row.status ? row.status + ' · ' : '') + OUTCOME_LABEL[row.outcome] + ' ' + row.elapsed + 'ms',
+        }
         executed.set(identityKey, row)
         liveRows.value.push(row)
         const assertFailed = row.assertions.some((a) => !a.pass)
@@ -1259,94 +1305,63 @@ async function runPlan(opts: RunPlanOptions = {}): Promise<void> {
   }
   const runRows = plannedIdentities.map((p) => newRowsByIdentity.get(p.identity)!)
   const runCounts = summarizeRows(runRows)
+  if(canvasPage){
+    runSummary.value = [runCounts.passed+' 通过',runCounts.failed+' 失败',runCounts.errors+' 错误',runCounts.skipped+' 跳过',
+      runCounts.simulated && runCounts.simulated+' 模拟',runCounts.cancelled && runCounts.cancelled+' 取消',
+      runCounts.notRun && runCounts.notRun+' 未执行'].filter(Boolean).join(' / ')
+    for(const p of plannedIdentities){
+      const row=newRowsByIdentity.get(p.identity)!
+      if(!executed.has(p.identity) && (!feedback.value[p.step.key]||feedback.value[p.step.key]?.label==='已暂停'))
+        feedback.value[p.step.key]={outcome:row.outcome,label:OUTCOME_LABEL[row.outcome]}
+    }
+  }
 
-  // 同条件定向重跑：按行身份替换结果（保留其它行与历史）；否则新建报告并关联上次运行
-  if (targetDrift || configVersion !== frozenVersion ||
-      fullPlan.some(s => s.idx>=0 && apiVersionOf(apis.items[s.idx])!==apiVersions[s.apiId])) {
-    prevReport = null
-    conditionKey = conditionKeyOf({...conditions,configVersion:runId})
-  }
-  let finalRows: RunRow[]
-  if (prevReport) {
-    const replaceMap = new Map<string, RunRow>()
-    for (const r of runRows) replaceMap.set(runRowIdentity(r), r)
-    const seen = new Set<string>()
-    const merged: RunRow[] = []
-    for (const old of prevReport.rows) {
-      const id = runRowIdentity(old)
-      const replacement = replaceMap.get(id)
-      if (replacement) {
-        seen.add(id)
-        merged.push(replacement)
-      } else {
-        merged.push(old)
-      }
-    }
-    for (const r of runRows) {
-      const id = runRowIdentity(r)
-      if (!seen.has(id)) merged.push(r)
-    }
-    finalRows = sortReportRows(merged)
-  } else {
-    finalRows = sortReportRows(runRows)
-  }
+  const finalRows = sortReportRows(runRows)
   const counts = summarizeRows(finalRows)
   const finishedAt = new Date().toISOString()
   const haltedLabel = userStopped ? undefined : haltReason && haltReason !== '手动停止' ? haltReason : undefined
-  const linkedRunId = !prevReport && isRerun ? parent?.runId : undefined
-  const linkedReportId = !prevReport && isRerun ? parent?.id : undefined
-  const newReport: RunReport = prevReport
-    ? {
-        ...prevReport,
-        runId,
-        sourceRunIds: [...prevReport.sourceRunIds, runId],
-        finishedAt,
-        ...counts,
-        stopped: userStopped,
-        haltedBy: haltedLabel,
-        assertStop: assertStopNow,
-        rows: finalRows,
-      }
-    : {
-        id: createReportId(),
-        configVersion: conditions.configVersion,
-        runId,
-        originRunId: runId,
-        sourceRunIds: [runId],
-        parentRunId: linkedRunId,
-        linkedRunId,
-        linkedReportId,
-        startedAt,
-        finishedAt,
-        mode: snapMode,
-        modeLabel,
-        executor: conditions.executor,
-        envId,
-        envName,
-        scenarioId,
-        scenarioName,
-        iterations: iters,
-        dataDigest: dataDigestNow,
-        dataRowCount: dataList.length,
-        apiVersions,
-        interfaceVersion: conditions.interfaceVersion,
-        planDigest,
-        conditionKey,
-        ...counts,
-        stopped: userStopped,
-        haltedBy: haltedLabel,
-        selected: fullPlan.length * Math.max(1, dataList.length) * iters,
-        assertStop: assertStopNow,
-        targetSummary: opts.targetSummary,
-        rows: finalRows,
-      }
-  if (prevReport && mergeTarget.index >= 0) {
-    reports.value = reports.value.map(r => (r.id === newReport.id ? newReport : r))
-  } else {
-    reports.value = [...reports.value, newReport]
+  const newReport: RunReport = {
+    projectName: plan.projectName,
+    revision: plan.revision,
+    selectedRowIds: plan.rowIds,
+    stepIds: fullPlan.map(step => step.key),
+    id: createReportId(),
+    configVersion: conditions.configVersion,
+    debugStepIds: range ? fullPlan.map(step => step.key) : undefined,
+    runId,
+    originRunId: runId,
+    sourceRunIds: [runId],
+    parentRunId: parent?.runId,
+    linkedRunId: parent?.runId,
+    linkedReportId: parent?.id,
+    startedAt,
+    finishedAt,
+    mode: snapMode,
+    modeLabel,
+    executor: conditions.executor,
+    envId,
+    envName,
+    scenarioId,
+    scenarioName,
+    iterations: iters,
+    dataDigest: dataDigestNow,
+    dataRowCount: plan.rowIds.length,
+    apiVersions,
+    interfaceVersion: conditions.interfaceVersion,
+    planDigest,
+    conditionKey,
+    ...counts,
+    stopped: userStopped,
+    haltedBy: haltedLabel,
+    selected: scopePlanned,
+    assertStop: assertStopNow,
+    targetSummary: modeLabel + ' · ' + plan.summary,
+    rows: finalRows,
   }
+  reports.value = [...reports.value, newReport]
   activeReportId.value = newReport.id
   project.view = 2
+  if (canvasPage) runnerOpen.value = false
 
   const failTotal = runCounts.failed + runCounts.errors
   const plain = (v: { executed: number }): string => `执行 ${v.executed} / 共 ${scopePlanned}`
@@ -1384,9 +1399,8 @@ function rerunDataRows(set: Set<number>): void {
     return
   }
   if (!project.guard('runtest')) return
-  // 以稳定 dataRowId 重跑整行（迭代隔离，数据行变量覆盖）
-  const ids = new Set(valid.map((i) => dataRows.value[i]!.id))
-  void runPlan({ onlyRowIds: ids })
+  const rowIds = new Set(valid.map(i => dataRows.value[i]!.id))
+  requestRun(undefined, { parent: lastReport.value ?? undefined, rowIds })
 }
 
 function rerunSelected(): void {
@@ -1394,51 +1408,29 @@ function rerunSelected(): void {
 }
 
 function rerunRow(r: RunRow): void {
-  if (running.value) return
-  if (r.dataRowId && dataRows.value.some((d) => d.id === r.dataRowId)) {
-    if (!project.guard('runtest')) return
-    void runPlan({ onlyRowIds: new Set([r.dataRowId]) })
+  if (!r.dataRowId || !dataRows.value.some(d => d.id === r.dataRowId)) {
+    ui.toast('原数据行已不存在，请重新选择')
     return
   }
-  if (r.dataRow !== undefined) rerunDataRows(new Set([r.dataRow]))
-  else ui.toast('该行没有数据行来源，无法按行重跑')
+  requestRun(undefined, { parent: lastReport.value!, rowIds: new Set([r.dataRowId]) })
 }
 
 function activeFailedRows(): RunRow[] {
-  return rows.value.filter((r) => r.outcome === 'failed' || r.outcome === 'error')
+  return rows.value.filter(r => r.outcome === 'failed' || r.outcome === 'error')
 }
 
-/** 仅重跑失败步骤：精确到上一次失败的行身份（保留其它结果；同条件合并 / 条件变更新建报告） */
 function rerunFailed(): void {
-  if (running.value) return
   const failed = activeFailedRows()
-  if (!failed.length) {
-    ui.toast('没有可重跑的失败项')
-    return
-  }
-  if (!project.guard('runtest')) return
-  const targets = new Set(failed.map((r) => runRowIdentity(r)))
-  void runPlan({ onlyTargets: targets })
+  if (failed.length) requestRun(undefined, { parent: lastReport.value!, failed })
 }
 
-/** 重跑失败数据行：整行重跑（覆盖该行全部步骤与迭代） */
 function rerunFailedDataRows(): void {
-  if (running.value) return
   const failed = activeFailedRows()
-  const ids = new Set<string>()
-  for (const r of failed) if (r.dataRowId) ids.add(r.dataRowId)
-  if (!ids.size) {
-    ui.toast('失败项中没有可定位的数据行（或数据表已更换）')
+  if (failed.some(r => !r.dataRowId)) {
+    ui.toast('无法定位原数据行，请重新选择')
     return
   }
-  if (!project.guard('runtest')) return
-  const existing = new Set(dataRows.value.map((d) => d.id))
-  const keep = new Set([...ids].filter((id) => existing.has(id)))
-  if (!keep.size) {
-    ui.toast('失败数据行已不在当前数据表中，无法按行重跑')
-    return
-  }
-  void runPlan({ onlyRowIds: keep })
+  requestRun(undefined, { parent: lastReport.value!, rowIds: new Set(failed.map(r => r.dataRowId!)) })
 }
 
 /**
@@ -1451,7 +1443,11 @@ function exportJsonReport(): void {
   const payload = {
     kind: 'specferry.run-report',
     schemaVersion: 2,
-    collection: apis.collection.name,
+    collection: rep.projectName,
+    revision: rep.revision,
+    stepIds: rep.stepIds,
+    selectedRowIds: rep.selectedRowIds,
+    targetSummary: rep.targetSummary,
     reportId: rep.id,
     runId: rep.runId,
     originRunId: rep.originRunId,
@@ -1539,7 +1535,7 @@ function exportJUnit(): void {
   const totalMs = rep.rows.reduce((a, r) => a + r.elapsed, 0)
   const clsBase = xmlEscape(
     [
-      apis.collection.name || 'SpecFerry',
+      rep.projectName || 'SpecFerry',
       rep.modeLabel,
       rep.envName || '未选择',
       rep.executor,
@@ -1760,7 +1756,13 @@ function rowClass(r: RunRow): string {
 </script>
 
 <template>
-  <article class="page" :class="{runnerOpen:project.view===0}">
+  <ScenarioCanvas v-if="canvasPage" :items="apis.items" :online-groups="apis.searchGroups" :feedback="feedback"
+    :running="running" :simulated="apis.execMode==='sim'" :can-run="session.permitted('runtest')"
+    :completed="liveRows.length" :traces="traces" :summary="runSummary" :paused="paused" v-model:breaks="breaks"
+    @debug="debugRun" @resume="resume" @run="requestRun()" @stop="stopRun" @settings="openRunner(0)" @history="openRunner(2)" />
+  <WorkbenchDialog v-if="!canvasPage || runnerOpen" :inline="!canvasPage" wide
+    :title="project.view===2?'运行记录':'运行设置'" @close="runnerOpen=false">
+  <article class="page" :class="{canvasRunner:canvasPage,runnerOpen:project.view===0}">
     <Teleport v-if="hasOverview && runKind==='collection' && project.view===0" to="#runOverview">
       <h2>本次运行 · {{ stepCount }}</h2>
       <p v-if="!stepCount" class="sub">请在接口列表中勾选要运行的请求。</p>
@@ -1770,23 +1772,23 @@ function rowClass(r: RunRow): string {
         </li>
       </ol>
     </Teleport>
-    <div class="spread pageHead">
+    <div class="spread pageHead" v-if="!canvasPage || project.view===0">
       <div class="pageHeadTitle">
-        <h1>自动化测试</h1>
+        <h1>{{canvasPage?scenarios.active?.name:'自动化测试'}}</h1>
         <p class="sub measured">
-          集合运行器 · 本地 Mock Server · 当前执行位置：{{ execLabel }} · 环境：{{ currentEnvName }}
+          <template v-if="!canvasPage">集合运行器 · 本地 Mock Server · </template>当前执行位置：{{ displayContext.modeLabel }} · 环境：{{ displayContext.envName }}
         </p>
       </div>
       <div class="row" :class="{runActions:project.view===0 && session.permitted('runtest')}">
         <span v-if="project.view===0" class="runSummary">
-          {{ runKind==='scenario' ? '场景 '+stepCount+' 步' : '已选 '+stepCount+'/'+runnable.length }} · {{ currentEnvName }} · {{ execLabel }}
+          {{ runKind==='scenario' ? '场景 '+stepCount+' 步' : '已选 '+stepCount+'/'+runnable.length }} · {{ displayContext.envName }} · {{ displayContext.modeLabel }}
         </span>
         <button
           v-if="project.view === 0 && session.permitted('runtest') && !running" 
           class="btn primary"
-          :disabled="running"
+          :disabled="running || !dataCount"
           title="确认运行信息后按顺序执行"
-          @click="requestRun"
+          @click="requestRun()"
         >
           <AppIcon name="play" :size="16" />{{ running ? '运行中…' : runKind === 'scenario' ? '运行场景' : '运行集合' }}
         </button>
@@ -1804,7 +1806,7 @@ function rowClass(r: RunRow): string {
       </div>
     </div>
 
-    <div class="tabs">
+    <div v-if="!canvasPage" class="tabs">
       <button
         v-for="(n, i) in TABS"
         :key="n"
@@ -1820,7 +1822,7 @@ function rowClass(r: RunRow): string {
     <template v-if="project.view === 0">
       <div class="panel">
         <div class="spread">
-          <div class="row">
+          <div v-if="!canvasPage" class="row">
             <button
               type="button"
               class="btn small"
@@ -1841,7 +1843,7 @@ function rowClass(r: RunRow): string {
             </button>
           </div>
           <span class="mute">
-            启动时固定：环境 {{ currentEnvName }} · 方式 {{ execLabel }}
+            启动时固定：环境 {{ displayContext.envName }} · 方式 {{ displayContext.modeLabel }}
           </span>
         </div>
         <div class="row" style="margin-top: 8px; gap: 12px; flex-wrap: wrap; align-items: center">
@@ -1928,17 +1930,23 @@ function rowClass(r: RunRow): string {
       <!-- 场景步骤 -->
       <div v-else class="panel">
         <div class="spread">
-          <button class="btn" @click="canvasOpen=!canvasOpen">{{canvasOpen?'收起画布':'流程画布'}}</button>
+          <button v-if="!canvasPage" class="btn" :disabled="running" @click="router.push('/canvas')">接口画布</button>
+          <label v-else-if="scenarios.active" class="row">间隔 (ms)
+            <input type="number" min="0" class="field compactField" :value="scenarios.active.intervalMs"
+              @change="scenarios.updateScenario(scenarios.active.id,{intervalMs:Number(($event.target as HTMLInputElement).value)})" />
+          </label>
+          <label v-if="canvasPage && scenarios.active" class="row">
+            <input type="checkbox" v-model="scenarios.active.stopOnError" :disabled="running"/> 失败时停止整个流程
+          </label>
           <strong>场景：{{ scenarios.active?.name ?? '（无场景）' }}</strong>
           <span class="mute">
             间隔 {{ scenarios.active?.intervalMs ?? 0 }} ms ·
             {{ scenarios.active?.stopOnError !== false ? '遇错停止' : '遇错继续' }}
           </span>
         </div>
-        <p class="sub">
+        <p v-if="!canvasPage" class="sub">
           按场景步骤顺序执行，同一接口可重复运行；步骤顺序与备注在左侧「测试场景」侧栏编辑，不改变接口树排序。
         </p>
-        <ScenarioCanvas v-if="canvasOpen&&!running" :items="apis.items" :feedback="feedback"/>
         <div v-if="!activeSteps.length" class="notice">当前场景没有启用的步骤，请在左侧侧栏添加步骤。</div>
         <div v-for="s in activeSteps" :key="s.key" class="runItem">
           <span class="badge">{{ s.stepNo }}</span>
@@ -2055,13 +2063,13 @@ function rowClass(r: RunRow): string {
         </template>
         <p class="sub" style="margin-top: 8px">
           总请求数：<b>{{ totalRequests }}</b>
-          （步骤 {{ stepCount }} × 数据行 {{ dataCount }} × 迭代 {{ iterCount }}）
-          · 数据摘要 <code class="mono">{{ currentDataDigest.slice(0, 12) }}…</code>
+          （{{ stepCount }} 个步骤 × {{ dataFileName ? `已选 ${dataCount}/${dataRows.length} 行` : '无文件 1 组' }} × {{ iterCount }} 轮）
+          · 全表摘要 <code class="mono">{{ currentDataDigest.slice(0, 12) }}…</code>
         </p>
       </div>
 
       <div v-if="liveRows.length && running" class="panel">
-        <strong>运行中… 已完成 {{ liveRows.length }} / {{ totalRequests }} 项</strong>
+        <strong>运行中… 已完成 {{ liveRows.length }} / {{ runningTotal }} 项</strong>
         <span class="mute">
           · 通过 {{ liveRows.filter((r) => r.outcome === 'passed').length }} / 模拟通过
           {{ liveRows.filter((r) => r.outcome === 'simulated').length }} / 失败
@@ -2230,7 +2238,7 @@ function rowClass(r: RunRow): string {
               <button
                 v-if="activeFailedRows().length && !running"
                 class="btn small"
-                title="仅重跑失败步骤（精确到迭代 / 数据行 / 步骤）；条件相同合并进本报告并递增 attempt，条件不同新建报告并关联上次运行"
+                title="仅重跑失败步骤（精确到迭代 / 数据行 / 步骤）；复核后新建关联报告，保留原结果"
                 @click="rerunFailed"
               >
                 仅重跑失败步骤（{{ activeFailedRows().length }}）
@@ -2287,7 +2295,7 @@ function rowClass(r: RunRow): string {
 
         <!-- 历史报告切换：条件不同新建并关联，历史报告保持不变 -->
         <div v-if="reports.length > 1" class="panel">
-          <strong>历史报告（{{ reports.length }}）· 仅相同条件合并，条件不同新建并关联上次运行</strong>
+          <strong>历史报告（{{ reports.length }}）· 重跑会新建关联报告</strong>
           <div class="row" style="flex-wrap: wrap; gap: 6px; margin-top: 6px">
             <button
               v-for="(rp, ri) in reports"
@@ -2422,7 +2430,12 @@ function rowClass(r: RunRow): string {
       <div v-else class="notice">暂无运行记录，请到「集合运行」执行一次集合。</div>
     </template>
   </article>
+  </WorkbenchDialog>
 </template>
+<style scoped>
+.page.canvasRunner {padding:0;border:0;margin:0;max-width:none;width:100%}
+.page.canvasRunner .pageHead h1{font-size:18px;overflow-wrap:anywhere}
+</style>
 
 <style scoped>
 /* F-03：窄屏头部纵向堆叠，主操作（运行场景/集合）独占一行，保证可见可点 */

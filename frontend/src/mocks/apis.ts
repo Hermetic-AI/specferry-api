@@ -277,6 +277,8 @@ export interface ApiItem {
   config?: ProtoConfig | null
   /** 稳定 ID（工作区文件 / 导出 / 示例关联用；旧数据缺省时由 store 补） */
   id?: string
+  /** OpenAPI 声明的操作标识，独立于对象 ID 与可编辑标题。 */
+  operationId?: string
   /** 所属子目录路径（相对一级分组 g，如 '订单/查询'；空 = 直接挂在分组下） */
   folder?: string
   /** 请求体类型（缺省按 json 处理） */

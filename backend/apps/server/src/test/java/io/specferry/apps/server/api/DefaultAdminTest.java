@@ -1,6 +1,10 @@
 package io.specferry.apps.server.api;
 
 import io.specferry.apps.server.auth.BootstrapService;
+import io.specferry.apps.server.api.dto.ProjectCreateRequestDto;
+import io.specferry.apps.server.service.ProjectConflictException;
+import io.specferry.apps.server.service.impl.WorkspaceManagementService;
+import org.springframework.security.access.AccessDeniedException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -10,6 +14,7 @@ import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
@@ -47,6 +52,41 @@ class DefaultAdminTest {
         var project = projects.createProject(new io.specferry.apps.server.api.dto.ProjectCreateRequestDto(
                 null, "first-project", "首个项目"), "test.member");
         assertThat(project.workspaceId()).isEqualTo(spaces.get(0).workspaceId());
+    }
+
+    @Autowired WorkspaceManagementService workspaces;
+
+    @Test
+    void onlyManagersCanWriteAndDeletedProjectsCannotBeRestored() throws Exception {
+        String developer = "test.developer";
+        mvc.perform(post("/api/v1/auth/register").contentType(MediaType.APPLICATION_JSON)
+                .content("""
+                        {"username":"test.developer","password":"test-only"}
+                        """)).andExpect(status().isCreated());
+        String workspace = workspaces.create("admin", "研发", "engineering").workspaceId();
+        workspaces.add("admin", workspace, developer, "developer");
+        var request = new ProjectCreateRequestDto(workspace, "catalog", "目录");
+        assertThat(directory.listWorkspaces(developer)).singleElement()
+                .matches(view -> !view.canCreateProject());
+        assertThatThrownBy(() -> workspaces.create(developer, "越权", "other"))
+                .isInstanceOf(AccessDeniedException.class);
+        assertThatThrownBy(() -> projects.createProject(request, developer))
+                .isInstanceOf(AccessDeniedException.class);
+        assertThatThrownBy(() -> projects.createProject(new ProjectCreateRequestDto(null, "try", null), developer))
+                .isInstanceOf(AccessDeniedException.class);
+
+        String id = projects.createProject(request, "admin").projectId();
+        assertThat(workspaces.projects(developer, workspace)).singleElement()
+                .matches(view -> view.canRead() && !view.canManage());
+        assertThatThrownBy(() -> projects.archiveProject(id, developer)).isInstanceOf(AccessDeniedException.class);
+        assertThatThrownBy(() -> projects.deleteProject(id, "admin")).isInstanceOf(ProjectConflictException.class);
+        projects.archiveProject(id, "admin");
+        assertThatThrownBy(() -> projects.deleteProject(id, developer)).isInstanceOf(AccessDeniedException.class);
+        projects.deleteProject(id, "admin");
+        assertThatThrownBy(() -> projects.restoreProject(id, "admin")).isInstanceOf(AccessDeniedException.class);
+        assertThat(workspaces.projects("admin", workspace)).isEmpty();
+        workspaces.transition("admin", workspace, "ARCHIVED");
+        workspaces.transition("admin", workspace, "DELETED");
     }
 
     @Test

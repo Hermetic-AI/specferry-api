@@ -28,6 +28,7 @@ import type {
   LineView,
   MeResponse,
   MetaResponse,
+  ProfileUpdate,
   ProjectCreatedResponse,
   ProjectView,
   WorkspaceView,
@@ -267,6 +268,25 @@ export const usePlatform = defineStore('platform', () => {
   let forbiddenRefreshInFlight = false
 
   const isOnline = computed(() => !!user.value && sessionState.value !== 'expired')
+  const accountName = computed(() => {
+    const name = user.value?.displayName?.trim()
+    return !name || /^[?？�]+$/u.test(name) ? user.value?.username || '账号' : name
+  })
+
+  async function updateProfile(input: ProfileUpdate): Promise<void> {
+    const account = user.value
+    if (!isOnline.value || !account || account.userId !== input.expectedUserId) {
+      throw new Error('当前账号已变更，请重新打开个人信息。')
+    }
+    const saved = await platformApi.updateProfile(input)
+    if (!isOnline.value || user.value !== account || saved.userId !== account.userId) {
+      throw new Error('会话已变更，请刷新后确认个人信息。')
+    }
+    // 保留会话对象，避免资料更新触发工作台的账号切换逻辑。
+    account.displayName = saved.displayName
+    account.avatar = saved.avatar
+    account.email = saved.email
+  }
   const connection = computed<'local' | 'online' | 'offline'>(() => {
     if (serverStatus.value === 'down') return 'offline'
     return isOnline.value ? 'online' : 'local'
@@ -878,7 +898,7 @@ export const usePlatform = defineStore('platform', () => {
       slug: '',
       displayName: '',
       isDefault: false,
-      canCreateProject: true,
+      canCreateProject: false,
       projectCount,
     }))
   })
@@ -1585,6 +1605,7 @@ export const usePlatform = defineStore('platform', () => {
     desktopPlatform,
     // getters
     isOnline,
+    accountName,
     sessionExpired,
     pausedWrites,
     loginAvailable,
@@ -1598,6 +1619,7 @@ export const usePlatform = defineStore('platform', () => {
     refreshMeta,
     refreshContext,
     login,
+    updateProfile,
     logout,
     selectProject,
     selectLine,

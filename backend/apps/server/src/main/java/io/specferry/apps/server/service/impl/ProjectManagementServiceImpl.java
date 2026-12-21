@@ -42,8 +42,7 @@ import java.util.function.Supplier;
 /**
  * 项目与协作线生命周期管理实现（P1-03）。
  *
- * <p>创建项目：解析空间（缺省取当前用户第一个 ACTIVE 成员空间并优先 default 空间）→ 校验空间成员
- * 身份 → 同空间 slug 预检（重复返回 409 PROJECT_CONFLICT，避免重复点击产生多个项目；并发由
+ * <p>创建项目：校验有效空间管理员身份 → 同空间 slug 预检（重复返回 409 PROJECT_CONFLICT，避免重复点击产生多个项目；并发由
  * {@code uq_project} 唯一键兜底映射 409）→ 单事务内插入 project 与默认协作线 main（head_rev=0、
  * 空线根）。写入成功后记录审计。
  *
@@ -79,11 +78,12 @@ public class ProjectManagementServiceImpl implements ProjectManagementService {
                     + " JOIN workspace w ON w.id = wm.workspace_id AND w.state = 'ACTIVE'"
                     + " WHERE wm.workspace_id = ? AND wm.user_id = ? AND wm.state = 'ACTIVE'";
 
-    /** 未指定 workspaceId：取当前用户第一个 ACTIVE 成员空间，优先 default 空间。 */
+    /** 未指定 workspaceId：取当前用户第一个可管理空间，优先 default 空间。 */
     private static final String SELECT_FIRST_ACTIVE_WORKSPACE =
             "SELECT wm.workspace_id FROM workspace_member wm"
                     + " JOIN workspace w ON w.id = wm.workspace_id AND w.state = 'ACTIVE'"
                     + " WHERE wm.user_id = ? AND wm.state = 'ACTIVE'"
+                    + " AND " + WorkspaceRoles.IS_ADMIN
                     + " ORDER BY CASE WHEN w.slug = 'default' THEN 0 ELSE 1 END, wm.joined_at ASC, w.id ASC"
                     + " LIMIT 1";
 
@@ -92,7 +92,7 @@ public class ProjectManagementServiceImpl implements ProjectManagementService {
                     + " VALUES (?, ?, ?, ?, ?, NULL, ?)";
 
     private static final String SELECT_PROJECT_ROW =
-            "SELECT workspace_id, slug, display_name, state, owner_id, archived_at FROM project WHERE id = ?";
+            "SELECT workspace_id, slug, display_name, state, owner_id, archived_at FROM project WHERE id = ? AND state <> 'DELETED'";
 
     private static final String UPDATE_PROJECT =
             "UPDATE project SET slug = ?, display_name = ? WHERE id = ?";
@@ -157,7 +157,7 @@ public class ProjectManagementServiceImpl implements ProjectManagementService {
         ObjectId requestedWorkspace = request.workspaceId() == null || request.workspaceId().isBlank()
                 ? null : parseObjectId(request.workspaceId(), FIELD_WORKSPACE_ID);
         ObjectId actorId = requireActor(principalName);
-        ObjectId workspaceId = resolveWorkspace(actorId, requestedWorkspace);
+        ObjectId workspaceId = resolveCreationWorkspace(actorId, requestedWorkspace);
 
         // 同空间 slug 已存在时明确返回 409（说明已存在），保证重复点击/重复提交只创建一个项目；
         // 并发场景由 uq_project(workspace_id, slug) 唯一键兜底映射同一错误码
@@ -172,6 +172,7 @@ public class ProjectManagementServiceImpl implements ProjectManagementService {
         String finalDisplayName = displayName;
         inTransaction(() -> {
             lockActiveSpace(workspaceId, actorId);
+            resolveCreationWorkspace(actorId, workspaceId);
             try {
                 jdbc().update(INSERT_PROJECT, projectId.toBytes(), workspaceId.toBytes(), slug,
                         finalDisplayName, STATE_ACTIVE, actorId.toBytes());
@@ -179,16 +180,6 @@ public class ProjectManagementServiceImpl implements ProjectManagementService {
                 throw new ProjectConflictException("项目 slug 已存在: " + slug);
             }
             try {
-                // 仅有其他项目角色的空间成员也必须能回读自己的新项目。只给新项目绑定角色。
-                if (jdbc().queryForList("""
-                        SELECT 1 FROM role_binding b JOIN role r ON r.id=b.role_id AND r.workspace_id=b.workspace_id
-                        JOIN role_action a ON a.role_id=r.id AND a.action='contract.read'
-                        WHERE b.workspace_id=? AND b.subject_type='user' AND b.subject_id=?
-                          AND b.scope_type='workspace' AND b.scope_id=b.workspace_id
-                          AND (b.expires_at IS NULL OR b.expires_at>UTC_TIMESTAMP(6)) LIMIT 1
-                        """, workspaceId.toBytes(), actorId.toBytes()).isEmpty()) {
-                    WorkspaceRoles.grant(jdbc(), workspaceId, actorId, projectId, "developer");
-                }
                 // 与 project 插入处于同一事务：默认协作线创建失败时整体回滚
                 revisionStore().createLine(projectId, defaultLineId, DEFAULT_LINE_NAME);
             } catch (IllegalArgumentException e) {
@@ -206,6 +197,7 @@ public class ProjectManagementServiceImpl implements ProjectManagementService {
     }
 
     @Override
+    @Transactional
     public ProjectView updateProject(String projectId, ProjectUpdateRequestDto request, String principalName) {
         ObjectId project = parseObjectId(projectId, FIELD_PROJECT_ID);
         ObjectId actorId = requireActor(principalName);
@@ -247,6 +239,7 @@ public class ProjectManagementServiceImpl implements ProjectManagementService {
     }
 
     @Override
+    @Transactional
     public ProjectArchiveResponse archiveProject(String projectId, String principalName) {
         ObjectId project = parseObjectId(projectId, FIELD_PROJECT_ID);
         ObjectId actorId = requireActor(principalName);
@@ -279,7 +272,6 @@ public class ProjectManagementServiceImpl implements ProjectManagementService {
         ObjectId project = parseObjectId(projectId, FIELD_PROJECT_ID);
         ObjectId actorId = requireActor(principalName);
         ProjectRow row = requireProjectForManage(project, actorId);
-        lockActiveSpace(row.workspaceId(), actorId);
         authorizeProjectManage(project, actorId, row);
         if (isArchived(row)) {
             jdbc().update(UPDATE_PROJECT_RESTORE, STATE_ACTIVE, project.toBytes());
@@ -289,6 +281,24 @@ public class ProjectManagementServiceImpl implements ProjectManagementService {
         }
         String displayName = row.displayName() != null ? row.displayName() : row.slug();
         return new ProjectView(project.value(), row.workspaceId().value(), row.slug(), displayName);
+    }
+
+    @Override
+    @Transactional
+    public void deleteProject(String projectId, String principalName) {
+        ObjectId project = parseObjectId(projectId, FIELD_PROJECT_ID);
+        ObjectId actor = requireActor(principalName);
+        ProjectRow row = requireProjectForManage(project, actor);
+        authorizeProjectManage(project, actor, row);
+        if (!STATE_ARCHIVED.equals(row.state())) {
+            throw new ProjectConflictException("请先归档项目");
+        }
+        jdbc().update("UPDATE project SET state='DELETED', slug=? WHERE id=?",
+                "~deleted-" + project.value(), project.toBytes());
+        jdbc().update("DELETE FROM role_binding WHERE workspace_id=? AND scope_type='project' AND scope_id=?",
+                row.workspaceId().toBytes(), project.toBytes());
+        ManagementAudit.record(auditSinkProvider, row.workspaceId(), project, actor,
+                ManagementAudit.ACTION_PROJECT_DELETE, ManagementAudit.RESOURCE_PROJECT, project, "PROJECT_DELETED");
     }
 
     @Override
@@ -376,20 +386,20 @@ public class ProjectManagementServiceImpl implements ProjectManagementService {
         }
     }
 
-    private ObjectId resolveWorkspace(ObjectId actorId, ObjectId requestedWorkspace) {
+    private ObjectId resolveCreationWorkspace(ObjectId actorId, ObjectId requestedWorkspace) {
         if (requestedWorkspace != null) {
-            List<byte[]> rows = jdbc().query(SELECT_ACTIVE_MEMBERSHIP,
+            List<byte[]> rows = jdbc().query(SELECT_ACTIVE_MEMBERSHIP + " AND " + WorkspaceRoles.IS_ADMIN,
                     (rs, rowNum) -> rs.getBytes("workspace_id"),
                     requestedWorkspace.toBytes(), actorId.toBytes());
             if (rows.isEmpty()) {
-                throw new AccessDeniedException("不是该空间的有效成员");
+                throw new AccessDeniedException("仅空间管理员可新建项目");
             }
             return requestedWorkspace;
         }
         List<byte[]> rows = jdbc().query(SELECT_FIRST_ACTIVE_WORKSPACE,
                 (rs, rowNum) -> rs.getBytes("workspace_id"), actorId.toBytes());
         if (rows.isEmpty()) {
-            throw new AccessDeniedException("当前用户没有可用的工作空间");
+            throw new AccessDeniedException("当前用户没有可管理的工作空间");
         }
         return ObjectId.fromBytes(rows.get(0));
     }
@@ -405,7 +415,12 @@ public class ProjectManagementServiceImpl implements ProjectManagementService {
             }
             throw new AccessDeniedException("项目不存在或未登记");
         }
-        return rows.get(0);
+        // 与空间归档保持相同的加锁顺序，避免并发恢复已删除的项目。
+        lockActiveSpace(rows.get(0).workspaceId(), actorId);
+        List<ProjectRow> locked = jdbc().query(SELECT_PROJECT_ROW + " FOR UPDATE",
+                ProjectManagementServiceImpl::mapProjectRow, project.toBytes());
+        if (locked.isEmpty()) throw new AccessDeniedException("项目不存在或未登记");
+        return locked.get(0);
     }
 
     private ProjectRow requireProjectRow(ObjectId project) {
@@ -420,13 +435,11 @@ public class ProjectManagementServiceImpl implements ProjectManagementService {
     /** 项目管理授权：项目 owner 直接允许，其余要求 member.manage（管理员具备全部权限）。 */
     private void authorizeProjectManage(ObjectId project, ObjectId actorId, ProjectRow row) {
         if (row.ownerId().equals(actorId)) {
-            resolveWorkspace(actorId, row.workspaceId());
             return;
         }
         ProjectAccessGuard guard = accessGuardProvider.getIfAvailable();
-        if (guard != null) {
-            guard.authorize(project, actorId, Action.MEMBER_MANAGE);
-        }
+        if (guard == null) throw new AccessDeniedException("无法验证项目管理权限");
+        guard.authorize(project, actorId, Action.MEMBER_MANAGE);
     }
 
     private void authorizeContractWrite(ObjectId project, ObjectId actorId) {

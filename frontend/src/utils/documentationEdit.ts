@@ -209,7 +209,23 @@ export function applyLocalDocumentation(item: ApiItem, draft: DocumentationDraft
     return [p.name, value, kind, p.description]
   })
   const keep = (r: ParamRow) => !r[0] || r[4] || !locations.includes(r[2].toLowerCase() as Location)
-  item.params = [...rows.filter((r) => r[2] !== 'Header'), ...item.params.filter(keep)]
+  // 以原来的试调行作为顺序基准，重命名或改说明时保留多值和禁用状态。
+  const updates = new Map(draft.parameters.flatMap((p, i) =>
+    p.initial?.where === 'query' && p.where === 'query' ? [[p.initial.name, rows[i]!] as const] : []))
+  const existing = new Set<ParamRow>()
+  const retained: ParamRow[] = []
+  for (const row of item.params) {
+    const update = row[2] === 'Query' && row[0] ? updates.get(row[0]) : undefined
+    if (update) {
+      existing.add(update)
+      retained.push([update[0], row[1], row[2], update[3], ...row.slice(4)] as ParamRow)
+    } else if (keep(row)) retained.push(row)
+  }
+  item.params = [
+    ...rows.filter(r => r[2] === 'Path'),
+    ...retained,
+    ...rows.filter(r => r[2] !== 'Header' && r[2] !== 'Path' && !existing.has(r)),
+  ]
   item.headers = [...rows.filter((r) => r[2] === 'Header'), ...item.headers.filter(keep)]
   item.docSections = [
     ...sectionsOf(draft.parameters),

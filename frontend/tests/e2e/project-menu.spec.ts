@@ -20,7 +20,12 @@ for (const shell of ['web', 'desk']) {
     const menu = page.getByRole('navigation', { name: '项目菜单' })
     await expect(trigger).toHaveCount(1)
     const primary = page.locator(shell === 'web' ? '.webnav button' : '#rail .railbtn')
-    await expect(primary).toHaveCount(shell === 'web' ? 4 : 3)
+    await expect(primary).toHaveCount(shell === 'web' ? 6 : 4)
+    const canvas = page.locator(shell === 'web' ? '.webnav' : '#rail').getByRole('button',{name:'接口画布',exact:true})
+    await expect(canvas).toBeVisible()
+    await canvas.click()
+    await expect(page).toHaveURL(/\/canvas$/)
+    await expect(page.locator('.wb-stage')).toBeVisible()
     await expect(page.locator('#top').getByRole('button', { name: '文档管理', exact: true })).toBeVisible()
     await expect(page.getByRole('button',{name:'空间与项目',exact:true})).toBeVisible()
     for (const [name, path] of Object.entries(destinations)) {

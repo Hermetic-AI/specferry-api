@@ -9,6 +9,7 @@ import io.specferry.core.model.ObjectId;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -34,8 +35,7 @@ import java.util.TreeMap;
  * contract.method（8 个 HTTP 方法之一）与以 / 开头的 contract.path；folder 必须有 name 且
  * 不重名；schema 必须有 name 与 schema 子树。导出降级项（warning，不阻断）：非 operation/
  * schema/settings/folder 种类跳过、非 http 协议 operation 跳过、manual.descriptionFile
- * 无法内联、parentId 指向不存在的 folder、相同 path+method 变体冲突（blocked：保留
- * orderKey 最小者，其余上报阻断条目，由调用方决定是否终止）。
+ * 无法内联、parentId 指向不存在的 folder。相同 path+method 必须显式选取唯一 ID。
  */
 public final class OpenApiExporter {
 
@@ -70,8 +70,15 @@ public final class OpenApiExporter {
 
     /** 编码入口，见类说明。 */
     public static OpenApiExport encode(List<IrObject> objects) {
+        return encode(objects, List.of());
+    }
+
+    public static OpenApiExport encode(List<IrObject> objects, List<String> keep) {
         Objects.requireNonNull(objects, "objects must not be null");
         List<ImportLoss> losses = new ArrayList<>();
+        List<OpenApiExport.Conflict> conflicts = new ArrayList<>();
+        Set<String> choices = new HashSet<>(keep);
+        if (choices.size() != keep.size()) throw new IllegalArgumentException("不能重复选择同一个对象");
 
         IrObject settings = null;
         TreeMap<String, IrObject> folders = new TreeMap<>();
@@ -97,8 +104,10 @@ public final class OpenApiExporter {
             }
         }
 
-        ObjectNode document = buildDocument(settings, folders, folderNames, operations, schemas, losses);
-        return new OpenApiExport(document, losses);
+        ObjectNode document = buildDocument(settings, folders, folderNames, operations, schemas, losses, conflicts, choices);
+        if (!choices.isEmpty()) throw new IllegalArgumentException("所选对象不属于当前版本的冲突项，请重新检查");
+        checkReferences(document, document, "", losses);
+        return new OpenApiExport(document, losses, conflicts);
     }
 
     // ------------------------------------------------------------------
@@ -115,6 +124,13 @@ public final class OpenApiExporter {
     }
 
     private static void collectOperation(IrObject object, List<OperationSlot> operations, List<ImportLoss> losses) {
+        JsonNode protocol = object.payload().get("protocol");
+        if (protocol == null || !protocol.isTextual() || !PROTOCOL_HTTP.equals(protocol.textValue())) {
+            losses.add(ImportLoss.warning(object.id().value(), ROOT_POINTER, REASON_PROTOCOL_NOT_EXPORTABLE,
+                    "protocol=" + (protocol == null || protocol.isNull() ? "缺省" : protocol.asText())
+                            + " 无法写入 OpenAPI，该 operation 已跳过"));
+            return;
+        }
         JsonNode contract = object.payload().get("contract");
         if (contract == null || !contract.isObject()) {
             throw new IllegalArgumentException("operation " + object.id().value() + " 缺少 contract 对象");
@@ -132,13 +148,6 @@ public final class OpenApiExporter {
         if (path == null || !path.isTextual() || !path.textValue().startsWith("/")) {
             throw new IllegalArgumentException(
                     "operation " + object.id().value() + " 的 contract.path 必须是以 / 开头的字符串");
-        }
-        JsonNode protocol = object.payload().get("protocol");
-        if (protocol == null || !protocol.isTextual() || !PROTOCOL_HTTP.equals(protocol.textValue())) {
-            losses.add(ImportLoss.warning(object.id().value(), ROOT_POINTER, REASON_PROTOCOL_NOT_EXPORTABLE,
-                    "protocol=" + (protocol == null || protocol.isNull() ? "缺省" : protocol.asText())
-                            + " 无法写入 OpenAPI，该 operation 已跳过"));
-            return;
         }
         operations.add(new OperationSlot(object, path.textValue(), methodKey));
     }
@@ -169,14 +178,15 @@ public final class OpenApiExporter {
 
     private static ObjectNode buildDocument(IrObject settings, TreeMap<String, IrObject> folders,
                                             Map<ObjectId, String> folderNames, List<OperationSlot> operations,
-                                            TreeMap<String, IrObject> schemas, List<ImportLoss> losses) {
+                                            TreeMap<String, IrObject> schemas, List<ImportLoss> losses,
+                                            List<OpenApiExport.Conflict> conflicts, Set<String> choices) {
         ObjectNode document = OpenApiCodec.JSON_MAPPER.createObjectNode();
         document.put("openapi", resolveOpenapiVersion(settings));
         writeInfo(document.putObject("info"), settings, losses);
         copyFromSettings(settings, "servers", document);
         copyFromSettings(settings, "security", document);
         writeTags(document, settings, folders);
-        writePaths(document.putObject("paths"), operations, folderNames, losses);
+        writePaths(document.putObject("paths"), operations, folderNames, losses, conflicts, choices);
         writeComponents(document, settings, schemas);
         writeExtensions(document, settings, losses);
         return document;
@@ -242,7 +252,9 @@ public final class OpenApiExporter {
     }
 
     private static void writePaths(ObjectNode paths, List<OperationSlot> operations,
-                                   Map<ObjectId, String> folderNames, List<ImportLoss> losses) {
+                                   Map<ObjectId, String> folderNames, List<ImportLoss> losses,
+                                   List<OpenApiExport.Conflict> conflicts, Set<String> choices) {
+        Set<String> operationIds = new HashSet<>();
         Map<String, Map<String, List<OperationSlot>>> byPath = new TreeMap<>();
         for (OperationSlot slot : operations) {
             byPath.computeIfAbsent(slot.path(), key -> new TreeMap<>())
@@ -259,13 +271,34 @@ public final class OpenApiExporter {
                 variants.sort(Comparator.comparing((OperationSlot slot) -> slot.object().orderKey())
                         .thenComparing(slot -> slot.object().id().value()));
                 OperationSlot winner = variants.get(0);
-                for (int i = 1; i < variants.size(); i++) {
-                    OperationSlot dropped = variants.get(i);
-                    losses.add(ImportLoss.blocked(dropped.object().id().value(), ROOT_POINTER, REASON_DUPLICATE_PATH_METHOD,
-                            "相同 path+method 变体须选取或拆分：保留 orderKey=" + winner.object().orderKey()
-                                    + " 的对象，丢弃 " + dropped.object().orderKey()));
+                if (variants.size() > 1) {
+                    String verb = method.toUpperCase(Locale.ROOT);
+                    String key = verb + " " + pathEntry.getKey();
+                    var candidates = variants.stream().map(OperationSlot::object)
+                            .map(o -> new OpenApiExport.Candidate(o.id().value(),
+                                    o.payload().at("/manual/summary").asText(o.payload().at("/contract/operationId").asText(key))))
+                            .toList();
+                    conflicts.add(new OpenApiExport.Conflict(verb, pathEntry.getKey(), candidates));
+                    var selected = variants.stream().filter(v -> choices.remove(v.object().id().value())).toList();
+                    if (selected.size() != 1) {
+                        losses.add(ImportLoss.blocked(null, ROOT_POINTER, REASON_DUPLICATE_PATH_METHOD,
+                                key + " 有 " + variants.size() + " 个接口，请选择一个要保留的对象"));
+                        continue;
+                    }
+                    winner = selected.get(0);
+                    for (OperationSlot dropped : variants) {
+                        if (dropped != winner) {
+                            losses.add(ImportLoss.warning(dropped.object().id().value(), ROOT_POINTER, REASON_DUPLICATE_PATH_METHOD,
+                                    key + " 仅保留 " + winner.object().id().value() + "，此对象不导出"));
+                        }
+                    }
                 }
-                pathItem.set(method, toOperationNode(winner, folderNames, losses));
+                ObjectNode node = toOperationNode(winner, folderNames, losses);
+                if (node.has("operationId") && !operationIds.add(node.path("operationId").asText())) {
+                    losses.add(ImportLoss.blocked(winner.object().id().value(), "/contract/operationId",
+                            "DUPLICATE_OPERATION_ID", "operationId 重复，请修改后重试"));
+                }
+                pathItem.set(method, node);
             }
         }
     }
@@ -304,6 +337,8 @@ public final class OpenApiExporter {
         }
 
         JsonNode contract = payload.get("contract");
+        if (contract.path("operationId").isTextual()) node.set("operationId", contract.get("operationId"));
+        if (contract.path("security").isArray()) node.set("security", contract.get("security").deepCopy());
         JsonNode parameters = contract.get("parameters");
         if (parameters != null && parameters.isArray()) {
             node.set("parameters", parameters.deepCopy());
@@ -371,9 +406,25 @@ public final class OpenApiExporter {
         return sb.toString();
     }
 
-    /**
-     * operation 输出槽：path+method 用于分组，重复变体按 orderKey 仲裁。
-     */
+    /** 只查当前导出文档，不跟随引用，不访问外部地址。 */
+    private static void checkReferences(JsonNode root, JsonNode node, String path, List<ImportLoss> losses) {
+        if (node.isArray()) {
+            for (int i = 0; i < node.size(); i++) checkReferences(root, node.get(i), path + "/" + i, losses);
+        } else if (node.isObject()) {
+            String ref = node.path("$ref").asText("");
+            if (ref.startsWith("#/") && root.at(ref.substring(1)).isMissingNode()) {
+                losses.add(ImportLoss.blocked(null, path + "/$ref", "UNRESOLVED_REF", "请补齐引用 " + ref));
+            } else if (!ref.isEmpty() && !ref.startsWith("#/")) {
+                losses.add(ImportLoss.warning(null, path + "/$ref", "EXTERNAL_REF", "未校验非文档内引用，请自行核对"));
+            }
+            for (var entry : node.properties()) {
+                if (!Set.of("example", "examples", "default", "enum").contains(entry.getKey())) {
+                    checkReferences(root, entry.getValue(), path + pointer(entry.getKey()), losses);
+                }
+            }
+        }
+    }
+
     private record OperationSlot(IrObject object, String path, String method) {
     }
 }

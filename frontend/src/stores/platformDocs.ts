@@ -201,6 +201,7 @@ export const usePlatformDocs = defineStore('platformDocs', () => {
 
   let loadSeq = 0
   let projectGen = 0
+  let contentSeq = 0
   let pollSeq = 0
   let pollTimer: ReturnType<typeof setTimeout> | undefined
   let listController: AbortController | null = null
@@ -256,6 +257,9 @@ export const usePlatformDocs = defineStore('platformDocs', () => {
   })
 
   function applyDetail(detail: DocSiteDetail): void {
+    if (detail.site.projectId !== platform.projectId || detail.site.audience !== 'MEMBERS') return
+    if (details.value[detail.site.siteId]?.site.currentReleaseId !== detail.site.currentReleaseId)
+      clearContent(detail.site.siteId)
     const normalized: DocSiteDetail = {
       site: detail.site,
       releases: dedupeReleases(detail.releases),
@@ -510,7 +514,7 @@ export const usePlatformDocs = defineStore('platformDocs', () => {
     try {
       const list = await platformApi.listSites(pid, controller.signal)
       if (token !== loadSeq || platform.projectId !== pid || !platform.isOnline) return
-      const deduped = dedupeSites(list)
+      const deduped = dedupeSites(list).filter(s => s.projectId === pid && s.audience === 'MEMBERS')
       sites.value = deduped
       // 仅保留仍在列表中的站点详情，避免已删除站点残留
       const keepDetails: Record<string, DocSiteDetail> = {}
@@ -746,7 +750,7 @@ export const usePlatformDocs = defineStore('platformDocs', () => {
         }
         return { ok: false, reason: 'read-failed', error: error.value }
       }
-      if (platform.projectId && platform.projectId !== projectId) {
+      if (platform.projectId !== projectId || platform.lineId !== lineId || before.site.siteId !== siteId) {
         return { ok: false, reason: 'cancelled', message: '当前项目已切换，已取消本次发布（未发送写请求）' }
       }
       applyDetail(before)
@@ -1037,6 +1041,11 @@ export const usePlatformDocs = defineStore('platformDocs', () => {
       ui.toast('当前账号无 contract.read 权限，不能读取站点内容')
       return
     }
+    const seq = ++contentSeq
+    const gen = projectGen
+    const serving = servingRelease.value
+    if (!serving || serving.siteId !== siteId) return
+    clearContent(siteId)
     contentLoadingSiteId.value = siteId
     if (Object.hasOwn(contentErrors.value, siteId)) {
       const next = { ...contentErrors.value }
@@ -1045,11 +1054,21 @@ export const usePlatformDocs = defineStore('platformDocs', () => {
     }
     try {
       const data = await platformApi.siteContent(siteId)
+      if (gen !== projectGen || seq !== contentSeq || !platform.can('contract.read')) return
+      const detail = await loadSiteDetail(siteId)
+      if (gen !== projectGen || seq !== contentSeq || !platform.can('contract.read')) return
+      if (detail?.site.currentReleaseId !== serving.releaseId || !data || typeof data !== 'object' ||
+        !('sourceRev' in data) || String(data.sourceRev) !== String(serving.rev)) {
+        contentErrors.value = { ...contentErrors.value,
+          [siteId]: makeLocalError('DOC_CONFLICT', '发布版本已变化或无法核对，请刷新站点后重试') }
+        return
+      }
       contents.value = { ...contents.value, [siteId]: data }
     } catch (err) {
+      if (gen !== projectGen || seq !== contentSeq) return
       contentErrors.value = { ...contentErrors.value, [siteId]: platformErrorInfo(err) }
     } finally {
-      if (contentLoadingSiteId.value === siteId) contentLoadingSiteId.value = ''
+      if (seq === contentSeq) contentLoadingSiteId.value = ''
     }
   }
 

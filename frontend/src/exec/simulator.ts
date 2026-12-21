@@ -1,5 +1,5 @@
 /**
- * 模拟执行器（ExecMode='sim'）：原型的假发送逻辑（frames 0→6、~500ms 推进、随机耗时）
+ * 模拟执行器（ExecMode='sim'）：原型的假发送逻辑（frames 0→6、~500ms 推进）
  * 迁移至此，签名与真实执行器对齐（ExecRequest → Promise<ExecResult> + onFrame）。
  * 用途：演示 / 离线环境 / 目标不允许跨域时的替代路径（docs/02 §1：显式选择，不静默切换）。
  * 演示数据源由 store 注入（configureSimulator）：sample() 响应体 / events() 事件全集，仅模拟执行使用。
@@ -14,11 +14,13 @@ export interface SimSource {
   events: () => string[]
 }
 
-let source: SimSource | null = null
+let fallback: SimSource | null = null
+const sources = new WeakMap<ExecRequest, SimSource>()
 
 /** store 启动时注入演示数据源（未注入时模拟器回退为回显请求） */
-export function configureSimulator(src: SimSource): void {
-  source = src
+export function configureSimulator(src: SimSource, request?: ExecRequest): void {
+  if (request) sources.set(request, src)
+  else fallback = src
 }
 
 /** 流式协议推进的帧数（原型 frames 0→6）与间隔 */
@@ -37,6 +39,13 @@ export async function simulate(
   const aborted = (): boolean => !!opts.signal?.aborted
   const t0 = performance.now()
 
+  // 等待过程中可能切换接口或项目，模拟数据必须在开始时就确定。
+  const source = sources.get(req) ?? fallback
+  const body = JSON.stringify(
+    source ? source.sample() : { method: req.method, url: req.url },
+    null,
+    2,
+  )
   const streamed = opts.kind === 'sse' || opts.kind === 'ws'
   emit({
     t: Date.now(),
@@ -59,14 +68,8 @@ export async function simulate(
     if (aborted()) return cancelResult()
   }
 
-  const body = JSON.stringify(
-    source ? source.sample() : { method: req.method, url: req.url },
-    null,
-    2,
-  )
   emit({ t: Date.now(), kind: 'close', name: 'done', data: '模拟完成' })
-  // 原型口径：完成耗时随机（74–192ms）；分段无真实网络 → null（诚实标注，不伪造分段）
-  const total = 74 + Math.floor(Math.random() * 119)
+  const total = Math.round(performance.now() - t0)
   return {
     ok: true,
     status: opts.kind === 'ws' ? 101 : 200,

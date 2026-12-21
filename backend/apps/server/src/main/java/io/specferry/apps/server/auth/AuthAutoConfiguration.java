@@ -39,6 +39,11 @@ public class AuthAutoConfiguration {
     }
 
     @Bean
+    public ProfileService profileService(JdbcTemplate jdbcTemplate) {
+        return new ProfileService(jdbcTemplate);
+    }
+
+    @Bean
     public UserDirectory userDirectory(JdbcTemplate jdbcTemplate) {
         return new JdbcUserDirectory(jdbcTemplate);
     }

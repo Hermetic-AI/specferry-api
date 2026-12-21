@@ -55,6 +55,9 @@ public interface ProjectManagementService {
      */
     ProjectView restoreProject(String projectId, String principalName);
 
+    /** 逻辑删除已归档项目，保留历史数据与审计。 */
+    void deleteProject(String projectId, String principalName);
+
     /**
      * 在项目下创建协作线（head_rev=0、空线根）；同项目重名 409 LINE_CONFLICT。
      *

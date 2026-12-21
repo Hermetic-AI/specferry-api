@@ -15,12 +15,11 @@ defaults:
 
 jobs:
   quality:
-    name: Quality Gate (type-check → lint → unit → build → e2e)
+    name: Frontend quality
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-node@v4
         with:
           node-version: 26
@@ -38,7 +37,11 @@ jobs:
         run: pnpm lint
 
       - name: Unit tests
-        run: pnpm test:unit
+        run: |
+          pnpm test:unit --reporter=default --reporter=junit --outputFile.junit=runner-unit.xml
+          python3 scripts/check-runner-results.py unit runner-unit.xml
+        env:
+          SF_YAPI_SAMPLE: tests/fixtures/runner-yapi.json
 
       - name: Build
         run: pnpm build
@@ -46,23 +49,86 @@ jobs:
       - name: Desktop smoke (static checks)
         run: pnpm smoke:desktop
 
+  integration:
+    name: Build, MySQL integration and browser checks
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: sf-ci-${{ github.run_id }}
+          MYSQL_ROOT_HOST: "%"
+        ports:
+          - 3306/tcp
+        options: >-
+          --health-cmd="mysqladmin ping -h localhost --silent"
+          --health-interval=5s --health-timeout=5s --health-retries=30
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Build backend and verify real MySQL suites
+        working-directory: backend
+        env:
+          DB_PORT: ${{ job.services.mysql.ports[3306] }}
+          MYSQL_PWD: sf-ci-${{ github.run_id }}
+        run: |
+          mysql -h127.0.0.1 -P"$DB_PORT" -uroot -e 'CREATE DATABASE sf_it; CREATE DATABASE sf_fresh; CREATE DATABASE sf_web;'
+          export SF_IT_MYSQL_USER=root SF_IT_MYSQL_PASSWORD="$MYSQL_PWD"
+          export SF_IT_MYSQL_URL="jdbc:mysql://127.0.0.1:$DB_PORT/sf_it?allowPublicKeyRetrieval=true&useSSL=false&connectionTimeZone=UTC"
+          export SF_FRESH_MYSQL_URL="${SF_IT_MYSQL_URL/sf_it/sf_fresh}"
+          bash gradlew clean build verifyLayering --no-parallel --max-workers=3
+          python3 scripts/check-it-results.py
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - uses: pnpm/action-setup@v4
+        with:
+          version: '12.29.0'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build
+        run: pnpm build
+
       - name: Install Playwright Chromium
         run: pnpm exec playwright install --with-deps chromium
 
-      - name: E2E (web local-mode smoke)
-        run: pnpm test:e2e
+      - name: Browser checks with isolated accounts and a built SPA
         env:
           CI: 'true'
-          # 在线模式用例需要真实平台服务；未提供服务时 online.spec.ts 明确标注 skipped
-          # E2E_PLATFORM_URL: ${{ vars.E2E_PLATFORM_URL }}
-
-      - name: Upload Playwright report on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: playwright-report
-          path: frontend/playwright-report
-          retention-days: 7
+          PLAYWRIGHT_JUNIT_OUTPUT_FILE: runner-e2e.xml
+          DB_PORT: ${{ job.services.mysql.ports[3306] }}
+          SPRING_DATASOURCE_PASSWORD: sf-ci-${{ github.run_id }}
+          SPRING_DATASOURCE_USERNAME: root
+          SPECFERRY_PORT: '41973'
+          E2E_BASE_URL: http://127.0.0.1:41974
+          E2E_PLATFORM_URL: http://127.0.0.1:41973
+          SF_MANAGEMENT_IT: '1'
+          SF_DOCS_IT: '1'
+          SF_IDENTITY_IT: '1'
+        run: |
+          export SPRING_DATASOURCE_URL="jdbc:mysql://127.0.0.1:$DB_PORT/sf_web?allowPublicKeyRetrieval=true&useSSL=false&connectionTimeZone=UTC"
+          export SPECFERRY_ADMIN_PASSWORD="$(openssl rand -hex 18)"
+          export SPECFERRY_SEED_ADMIN_PASSWORD="$SPECFERRY_ADMIN_PASSWORD"
+          export SPECFERRY_SEED_MEMBER_PASSWORD="$(openssl rand -hex 18)"
+          export SPECFERRY_DATA_DIR="$RUNNER_TEMP/runner-data" SPECFERRY_PUBLIC_URL="$E2E_BASE_URL"
+          (cd ../backend && exec java -jar apps/server/build/libs/*.jar) > "$RUNNER_TEMP/runner-backend.log" 2>&1 &
+          api=$!
+          node scripts/runner-preview.mjs &
+          web=$!
+          trap 'kill "$web" "$api" 2>/dev/null || true' EXIT
+          curl -fsS --retry 45 --retry-connrefused --retry-delay 2 "$E2E_PLATFORM_URL/api/v1/meta" >/dev/null
+          curl -fsS --retry 10 --retry-connrefused "$E2E_BASE_URL" >/dev/null
+          node scripts/prepare-runner-e2e.mjs
+          pnpm exec playwright test --trace=off --retries=0 --reporter=list,junit
+          python3 scripts/check-runner-results.py e2e runner-e2e.xml
 
   desktop:
     runs-on: windows-latest
@@ -78,3 +144,4 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: node --test scripts/workspace-close.test.mjs
       - run: pnpm pack:smoke
+      - run: node scripts/smoke-response-download.mjs

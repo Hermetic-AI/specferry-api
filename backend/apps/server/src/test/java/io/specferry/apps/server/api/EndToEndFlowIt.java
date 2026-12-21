@@ -99,7 +99,6 @@ class EndToEndFlowIt {
     private static ObjectId workspaceId;
     private static String workspaceSlug;
     private static ObjectId roleId;
-    private static String roleCode;
     private static boolean bootstrapped;
 
     private static MockHttpSession adminSession;
@@ -179,7 +178,6 @@ class EndToEndFlowIt {
             workspaceId = ObjectId.newId();
             workspaceSlug = "it-e2e-" + RUN_SUFFIX;
             roleId = ObjectId.newId();
-            roleCode = "it-admin-" + RUN_SUFFIX;
             ensureAuthData();
             bootstrapped = false;
         } else {
@@ -216,8 +214,9 @@ class EndToEndFlowIt {
             assertThat(defaultWorkspace).as("bootstrap 应创建默认空间 default").hasSize(1);
             workspaceId = ObjectId.fromBytes(defaultWorkspace.get(0));
             workspaceSlug = AuthSchema.DEFAULT_WORKSPACE_SLUG;
-            roleId = ObjectId.newId();
-            roleCode = "it-admin-" + RUN_SUFFIX;
+            roleId = ObjectId.fromBytes(jdbc.queryForObject(
+                    "SELECT id FROM role WHERE workspace_id=? AND code='admin' AND builtin=TRUE",
+                    byte[].class, workspaceId.toBytes()));
             ensureAuthData();
             bootstrapped = true;
         }
@@ -299,6 +298,12 @@ class EndToEndFlowIt {
                 .andExpect(jsonPath("$.counts.schemas").value(1))
                 .andExpect(jsonPath("$.counts.folders").value(1))
                 .andExpect(jsonPath("$.counts.hasSettings").value(true));
+
+        // 同一登录会话可从已导入的快照检索契约。测试项目不在模型白名单中。
+        JsonNode answer = postJson("/api/v1/projects/{projectId}/lines/{lineId}/assistant/ask",
+                projectId.value(), lineId.value(), "{\"question\":\"查询订单\",\"rev\":1}");
+        assertThat(answer.path("mode").asText()).isEqualTo("search");
+        assertThat(answer.path("sources").path(0).path("path").asText()).isEqualTo("/orders/{id}");
 
         // 首次导出：200、附件名 openapi.json、文档语义等价
         MvcResult first = mvc.perform(get(ImportExportController.PATH_EXPORT, projectId.value(), lineId.value())
@@ -576,8 +581,8 @@ class EndToEndFlowIt {
                         + " VALUES (?, ?, ?, ?) ON DUPLICATE KEY UPDATE state = VALUES(state)",
                 workspaceId.toBytes(), adminUserId.toBytes(), AuthSchema.STATE_ACTIVE, now);
         jdbc.update("INSERT INTO " + AuthSchema.TABLE_ROLE + "(workspace_id, id, code, builtin)"
-                        + " VALUES (?, ?, ?, FALSE) ON DUPLICATE KEY UPDATE code = VALUES(code)",
-                workspaceId.toBytes(), roleId.toBytes(), roleCode);
+                        + " VALUES (?, ?, ?, TRUE) ON DUPLICATE KEY UPDATE code = VALUES(code)",
+                workspaceId.toBytes(), roleId.toBytes(), AuthSchema.ROLE_ADMIN);
         for (Action action : Action.values()) {
             jdbc.update("INSERT INTO " + AuthSchema.TABLE_ROLE_ACTION + "(role_id, action) VALUES (?, ?)"
                     + " ON DUPLICATE KEY UPDATE action = VALUES(action)", roleId.toBytes(), action.code());

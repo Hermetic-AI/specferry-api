@@ -83,8 +83,20 @@ public record ImportOpenApiResponse(
      * @param objectId 目标对象 ID（匹配既有对象时为其 ID，新对象为候选 ID）
      * @param kind     对象种类编码
      * @param identity 稳定身份描述（settings / folder name / operation key / schema name）
+     * @param fieldChanges 相对于目标 IR 对象的字段路径及处理原因，省略字段值
      */
-    public record PreviewChange(String action, String objectId, String kind, String identity) {
+    public record PreviewChange(String action, String objectId, String kind, String identity,
+            List<FieldChange> fieldChanges) {
+        public PreviewChange {
+            fieldChanges = List.copyOf(fieldChanges);
+        }
+
+        public PreviewChange(String action, String objectId, String kind, String identity) {
+            this(action, objectId, kind, identity, List.of());
+        }
+    }
+
+    public record FieldChange(String path, String reason) {
     }
 
     /**

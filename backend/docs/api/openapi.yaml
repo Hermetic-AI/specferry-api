@@ -888,10 +888,103 @@ paths:
           $ref: '#/components/responses/PayloadTooLarge'
         '422':
           $ref: '#/components/responses/ValidationError'
-  /api/v1/projects/{projectId}/lines/{lineId}/export/openapi:
+  /api/v1/projects/{projectId}/lines/{lineId}/export/openapi/preview:
     get:
       tags: [import-export]
-      summary: 导出协作线为 OpenAPI 文档
+      summary: 检查当前分支的 OpenAPI 导出冲突与损失
+      operationId: previewOpenApiExport
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+        - $ref: '#/components/parameters/LineId'
+      responses:
+        '200':
+          description: 当前版本、每个冲突的候选对象与损失
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OpenApiExportPreview'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+    post:
+      tags: [import-export]
+      summary: 核对所选对象与最终损失
+      operationId: previewOpenApiSelection
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+        - $ref: '#/components/parameters/LineId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OpenApiExportSelection'
+      responses:
+        '200':
+          description: 当前版本、候选对象与选择后的损失
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OpenApiExportPreview'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+  /api/v1/projects/{projectId}/lines/{lineId}/export/openapi:
+    post:
+      tags: [import-export]
+      summary: 按核对过的版本与对象 ID 下载
+      operationId: exportOpenApiSelection
+      parameters:
+        - $ref: '#/components/parameters/ProjectId'
+        - $ref: '#/components/parameters/LineId'
+        - name: format
+          in: query
+          schema: {type: string, enum: [json, yaml], default: json}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OpenApiExportSelection'
+      responses:
+        '200':
+          description: 附件 openapi.json 或 openapi.yaml
+          headers:
+            X-Specferry-Export-Warnings:
+              schema: {type: integer}
+              description: 转换损失数量
+          content:
+            application/json:
+              schema: {type: string}
+            application/yaml:
+              schema: {type: string}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+    get:
+      tags: [import-export]
+      summary: 无冲突时直接下载，有冲突时返回 422 并要求先预览
       operationId: exportOpenApi
       parameters:
         - $ref: '#/components/parameters/ProjectId'
@@ -915,7 +1008,7 @@ paths:
             X-Specferry-Export-Warnings:
               schema:
                 type: integer
-              description: 存在 blocked 级导出损失时的条目数（仍正常返回文档）
+              description: 转换损失数量
           content:
             application/json:
               schema:
@@ -1929,6 +2022,41 @@ components:
           type: integer
         hasSettings:
           type: boolean
+    OpenApiExportSelection:
+      type: object
+      required: [expectedRev, keep]
+      properties:
+        expectedRev: {type: integer, format: int64, minimum: 0}
+        keep:
+          type: array
+          uniqueItems: true
+          description: 每组同方法同路径接口仅保留一个 ID，无冲突时传空数组
+          items: {type: string, format: uuid}
+    OpenApiExportPreview:
+      type: object
+      required: [rev, conflicts, losses]
+      properties:
+        rev: {type: integer, format: int64}
+        conflicts:
+          type: array
+          items:
+            type: object
+            required: [method, path, candidates]
+            properties:
+              method: {type: string}
+              path: {type: string}
+              candidates:
+                type: array
+                items:
+                  type: object
+                  required: [id, name]
+                  properties:
+                    id: {type: string, format: uuid}
+                    name: {type: string}
+        losses:
+          type: array
+          items:
+            $ref: '#/components/schemas/LossView'
     LossView:
       type: object
       required: [severity, reason]
@@ -1989,6 +2117,18 @@ components:
           type: string
         identity:
           type: string
+        fieldChanges:
+          description: 相对目标 IR 对象的 JSON Pointer。已有对象保留本地执行配置、人工内容、目录和排序。
+          type: array
+          items:
+            type: object
+            required: [path, reason]
+            properties:
+              path:
+                type: string
+              reason:
+                type: string
+                enum: [removed, incompatible, retained, updated]
     PreviewConflict:
       type: object
       required: [reason, message]

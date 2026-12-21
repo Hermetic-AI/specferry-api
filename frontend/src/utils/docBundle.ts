@@ -1,62 +1,34 @@
 import { dump } from 'js-yaml'
-import { httpMethods } from '@/mocks/apis'
-import { paramNames, type DocField, type PublicDoc } from './apiDocumentation'
+import { selectOpenApiOperations } from '@/formats/openapiConflicts'
+import { paramNames, type PublicDoc } from './apiDocumentation'
+import { schema } from './docSchema'
 import { downloadDocument, downloadDocs, exportDocMarkdown } from './docExport'
 
 export type DocFormat = 'md' | 'html' | 'json' | 'yaml'
 export interface Entry {
+  id?: string
+  operationId?: string
   doc: PublicDoc
   directory: string
 }
-type Schema = {
-  type: string
-  description?: string
-  properties?: Record<string, Schema>
-  items?: Schema
-  required?: string[]
-  example?: unknown
-  format?: string
-}
 
-// 用文档的字段层级构造独立的 schema，不读取调试请求的值。
-function schema(fields: DocField[]): Schema {
-  let root: Schema = { type: 'object' }
-  const stack: Schema[] = [root]
-  for (const f of fields) {
-    const array = f.type.endsWith('[]')
-    const type = f.type.replace(/\[\]$/, '')
-    const leaf: Schema = {
-      type: ['integer', 'boolean', 'object', 'number', 'string', 'null'].includes(type)
-        ? type
-        : 'string',
-    }
-    if (type === 'file') leaf.format = 'binary'
-    const node: Schema = array ? { type: 'array', items: leaf } : leaf
-    if (f.description) node.description = f.description
-    if (f.example !== undefined) node.example = f.example
-    stack[f.depth + 1] = leaf
-    if (!f.depth && fields.length && (f.name === '[]' || f.name === '$')) {
-      root = node
-      continue
-    }
-    const parent = stack[f.depth]
-    if (!parent) continue
-    parent.properties ??= Object.create(null) as Record<string, Schema>
-    parent.properties[f.name] = node
-    if (f.required) (parent.required ??= []).push(f.name)
-  }
-  return root
+export function planDocumentSpec(entries: Entry[], keep: Record<string, string>) {
+  return selectOpenApiOperations(entries.map((item) => ({
+    method: item.doc.method,
+    path: item.doc.path,
+    name: item.doc.name,
+    id: item.id,
+    operationId: item.operationId,
+    item,
+  })), keep)
 }
 
 export function documentSpec(title: string, entries: Entry[]) {
   const paths: Record<string, Record<string, unknown>> = Object.create(null)
-  let skipped = 0
-  for (const { doc, directory } of entries) {
+  const plan = planDocumentSpec(entries, {})
+  if (plan.blocked) throw new Error(plan.errors.join('、'))
+  for (const { doc, directory, operationId } of plan.selected) {
     const method = doc.method.toLowerCase()
-    if (!httpMethods.some((m) => m === doc.method) || paths[doc.path]?.[method]) {
-      skipped++
-      continue
-    }
     const parameters: Record<string, unknown>[] = []
     const responses: Record<string, Record<string, unknown>> = {}
     const op: Record<string, unknown> = {
@@ -66,6 +38,7 @@ export function documentSpec(title: string, entries: Entry[]) {
       responses,
     }
     if (directory) op.tags = [directory]
+    if (operationId) op.operationId = operationId
     for (const section of doc.sections) {
       const where = Object.entries(paramNames).find(([, label]) => label === section.title)?.[0]
       if (where) {
@@ -113,7 +86,7 @@ export function documentSpec(title: string, entries: Entry[]) {
     if (!Object.keys(responses).length) responses.default = { description: '响应' }
     ;(paths[doc.path] ??= {})[method] = op
   }
-  return { spec: { openapi: '3.1.0', info: { title, version: '1.0.0' }, paths }, skipped }
+  return { spec: { openapi: '3.1.0', info: { title, version: '1.0.0' }, paths }, skipped: plan.skipped.length }
 }
 
 export function downloadBundle(title: string, entries: Entry[], format: DocFormat) {
@@ -137,5 +110,5 @@ export function downloadBundle(title: string, entries: Entry[], format: DocForma
     format === 'json' ? JSON.stringify(spec, null, 2) : dump(spec, { lineWidth: -1 }),
     format,
   )
-  if (skipped) return '已跳过 ' + skipped + ' 个非 HTTP 或方法和路径重复的接口'
+  if (skipped) return '已跳过 ' + skipped + ' 个非 HTTP 接口'
 }

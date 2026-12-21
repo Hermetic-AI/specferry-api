@@ -19,6 +19,7 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
+import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -127,6 +128,12 @@ public class ProjectController {
     public ProjectArchiveResponse archiveProject(
             @PathVariable String projectId, Authentication authentication) {
         return projectManagementService.archiveProject(projectId, authentication.getName());
+    }
+
+    @DeleteMapping(PATH_PROJECT)
+    public ResponseEntity<Void> deleteProject(@PathVariable String projectId, Authentication authentication) {
+        projectManagementService.deleteProject(projectId, authentication.getName());
+        return ResponseEntity.noContent().build();
     }
 
     /**

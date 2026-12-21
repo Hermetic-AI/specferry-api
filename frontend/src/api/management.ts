@@ -45,5 +45,6 @@ export const management = {
   editProject: (id: string, data: Details) => http.patch<ProjectView>(project(id), data),
   archiveProject: (id: string) =>
     http.post<{ syncBindingCount: number; releaseCount: number }>(project(id) + '/archive'),
+  removeProject: (id: string) => http.delete<void>(project(id)),
   restoreProject: (id: string) => http.post<ProjectView>(project(id) + '/restore'),
 }

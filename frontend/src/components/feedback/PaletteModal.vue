@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { onlineActions } from '@/composables/onlineActions'
+import { usePlatform } from '@/stores/platform'
+import { computed, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useSession } from '@/stores/session'
 import { useUi } from '@/stores/ui'
@@ -11,13 +13,17 @@ import { useActions } from '@/composables/useActions'
 const router = useRouter()
 const session = useSession()
 const ui = useUi()
-const apis = useDataSource().mode.value === 'online' ? useOnlineApis() : useApis()
+const online = useDataSource().mode.value === 'online'
+const platform = usePlatform()
+const apis = online ? useOnlineApis() : useApis()
 const { openDetail } = useApiNavigation()
 const { run } = useActions()
 
 const q = ref('')
 const active = ref(0)
 const fieldEl = ref<HTMLInputElement | null>(null)
+
+onMounted(() => fieldEl.value?.focus())
 
 interface Entry {
   action: string
@@ -42,6 +48,17 @@ interface Alias {
 }
 
 const aliases: Alias[] = [
+  {
+    id: 'curl-import',
+    keys: ['curl', '粘贴命令'],
+    title: '导入 cURL',
+    target: 'formats',
+    go: () => {
+      ui.closeModal()
+      if (online) onlineActions().edit(undefined, '', 'HTTP', true)
+      else void router.push('/formats?anchor=import&import=curl')
+    },
+  },
   {
     id: 'har-import',
     keys: ['har', '抓包'],
@@ -113,7 +130,7 @@ const entries = computed<Entry[]>(() => [
     action: 'open:' + i,
     name: x.name,
     chip: x.m,
-    url: x.url,
+    url: apis.maskRequestUrl(x.url, i),
   })),
   ...session.pagesForRole().map((d) => ({
     action: 'go:' + d.key,
@@ -124,11 +141,16 @@ const entries = computed<Entry[]>(() => [
 ])
 
 /** 关键词命中的任务别名（按当前角色权限过滤；空关键词不参与合并，保持默认视图不变） */
+function available(alias: Alias) {
+  if (alias.id === 'har-import' && online) return false
+  if (alias.id === 'curl-import' && online) return !ui.paletteAboveModal && platform.can('contract.write')
+  return session.canOpen(alias.target)
+}
 const aliasHits = computed<Alias[]>(() => {
   const kw = q.value.trim().toLowerCase()
   if (!kw) return []
   return aliases.filter(
-    (a) => session.canOpen(a.target) && a.keys.some((k) => kw.includes(k) || k.includes(kw)),
+    (a) => available(a) && a.keys.some((k) => kw.includes(k) || k.includes(kw)),
   )
 })
 
@@ -152,11 +174,11 @@ const results = computed<Entry[]>(() => {
 })
 
 /** 无结果推荐（P2·10）：高频任务 chips，点击直达 */
-const recoIds = ['har-import', 'switch-env', 'proto-center'] as const
+const recoIds = [online ? 'curl-import' : 'har-import', 'switch-env', 'proto-center'] as const
 const recos = computed<Entry[]>(() =>
   recoIds
     .map((id) => aliases.find((a) => a.id === id))
-    .filter((a): a is Alias => !!a && session.canOpen(a.target))
+    .filter((a): a is Alias => !!a && available(a))
     .map((a) => ({ action: 'reco:' + a.id, name: a.title, chip: '', url: '', alias: a })),
 )
 

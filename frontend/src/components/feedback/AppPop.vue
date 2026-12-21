@@ -61,15 +61,37 @@ onBeforeUnmount(() => document.removeEventListener('click', onDocClick, true))
 </script>
 
 <template>
-  <div v-if="ui.pop && items.length" id="pop" ref="popEl" :style="pos" @click.stop>
+  <div
+    v-if="ui.pop && items.length"
+    id="pop"
+    :class="{ createMenu: ui.pop.layout === 'create' }"
+    ref="popEl"
+    :style="pos"
+    @click.stop
+  >
     <template v-for="(it, i) in items" :key="it.action + ':' + i">
       <div v-if="it.heading" class="menuHeading">{{ it.heading }}</div>
       <!-- 纯分组标题项（label 为空）只渲染标题，不出按钮 -->
-      <button v-if="it.label" class="choice" :class="{ active: it.active, danger: it.danger }" @click="pick(it)">
-        <AppIcon v-if="it.icon" :name="it.icon" :size="16" />
-        <span class="popText"
-          >{{ it.label }}<small v-if="it.sub" class="mute">{{ it.sub }}</small></span
+      <button
+        v-if="it.label"
+        class="choice"
+        :class="{ active: it.active, danger: it.danger }"
+        @click="pick(it)"
+      >
+        <span
+          v-if="ui.pop.layout === 'create' && it.icon"
+          class="menuIcon"
+          :class="{ colored: it.iconColor }"
+          :style="{ backgroundColor: it.iconColor }"
         >
+          <AppIcon :name="it.icon" :size="15" />
+        </span>
+        <AppIcon v-else-if="it.icon" :name="it.icon" :size="16" />
+        <span class="popText"
+          >{{ it.label
+          }}<small v-if="it.sub && !ui.pop.layout" class="mute">{{ it.sub }}</small></span
+        >
+        <kbd v-if="ui.pop.layout && it.sub">{{ it.sub }}</kbd>
         <AppIcon v-if="it.active" name="check" :size="15" />
       </button>
     </template>
@@ -89,5 +111,56 @@ onBeforeUnmount(() => document.removeEventListener('click', onDocClick, true))
   align-items: flex-start;
   text-align: left;
   line-height: 1.7;
+}
+
+#pop.createMenu {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  width: min(368px, calc(100vw - 16px));
+  padding: 9px;
+  column-gap: 4px;
+}
+.createMenu .menuHeading {
+  grid-column: 1 / -1;
+  margin: 7px 8px 4px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+  font-size: 12px;
+}
+.createMenu .menuHeading:first-child {
+  border: none;
+  margin-top: 0;
+  padding-top: 3px;
+}
+.createMenu .choice {
+  align-items: center;
+  padding: 7px 8px;
+  min-height: 36px;
+}
+.createMenu .choice:has(kbd) {
+  grid-column: 1 / -1;
+}
+.createMenu .choice:is(:hover, :focus-visible) {
+  background: var(--light);
+  color: var(--accent);
+}
+.menuIcon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 21px;
+  height: 21px;
+  color: var(--muted);
+  border-radius: 6px;
+  background: var(--soft);
+}
+.menuIcon.colored {
+  color: white;
+}
+.createMenu kbd {
+  margin-left: auto;
+  font: inherit;
+  font-size: 12px;
+  color: var(--muted);
 }
 </style>

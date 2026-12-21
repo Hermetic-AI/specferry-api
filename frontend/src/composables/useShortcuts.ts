@@ -38,7 +38,9 @@ export function useShortcuts() {
 
     if (mod && e.key.toLowerCase() === 'k') {
       e.preventDefault()
-      ui.openModal('搜索或跳转', PaletteModal)
+      if (ui.modal) {
+        if (ui.modal.component !== PaletteModal) ui.paletteAboveModal = true
+      } else ui.openModal('搜索或跳转', PaletteModal)
       return
     }
 

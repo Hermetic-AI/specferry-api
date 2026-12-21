@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch, watchEffect } from 'vue'
+import SourceScan from '@/views/models/SourceScan.vue'
 import { useRoute, useRouter } from 'vue-router'
 import { getApiBase, isApiError } from '@/api/http'
 import { platformApi } from '@/api/platform'
-import type { ExportOpenApiFile, ImportOpenApiResponse } from '@/api/types'
+import type { ImportOpenApiResponse } from '@/api/types'
 import { usePlatform, type PlatformErrorInfo } from '@/stores/platform'
 import PlatformErrorBox from '@/components/feedback/PlatformErrorBox.vue'
 import { useApis, type ImportChoice, type ImportPlan, type ImportPreviewRow } from '@/stores/apis'
@@ -29,8 +30,12 @@ import { groups, type ApiItem, type ResponseExample } from '@/mocks/apis'
 import { exportSpecFerry, parseSpecFerry } from '@/formats/specferry'
 import { prepareOnlineImport,convertYapi } from '@/formats/yapi'
 import { exportOpenApi, parseOpenApi } from '@/formats/openapi'
+import { planOpenApiExport } from '@/formats/openapiPlan'
+import { useModels } from '@/stores/models'
+import OpenApiChoices from './OpenApiChoices.vue'
+import OnlineOpenApiExport from './OnlineOpenApiExport.vue'
 import { exportPostman, parsePostman, looksLikePostman } from '@/formats/postman'
-import { buildCurl, parseCurl, CURL_LOSS_NOTES } from '@/formats/curl'
+import { parseCurl, CURL_LOSS_NOTES } from '@/formats/curl'
 import { parseHar, looksLikeHar } from '@/formats/har'
 import {
   CODE_LANGS,
@@ -167,7 +172,6 @@ async function digestBytes(bytes: Uint8Array): Promise<string> {
 }
 
 const srvOnline = computed(() => platform.isOnline)
-const srvCanRead = computed(() => platform.isOnline && platform.can('contract.read'))
 const srvCanWrite = computed(() => platform.isOnline && platform.can('contract.write'))
 
 const srvImportContentType = ref<SrvContentType>('application/json')
@@ -209,11 +213,6 @@ function restoredMismatchReason(r: PersistedImportOp): string {
   if (r.lineId !== platform.lineId) bits.push('协作线不同')
   return bits.join('、') || '上下文不一致'
 }
-
-const srvExportFormat = ref<'json' | 'yaml'>('json')
-const srvExporting = ref(false)
-const srvExportResult = ref<ExportOpenApiFile | null>(null)
-const srvExportError = ref<PlatformErrorInfo | null>(null)
 
 const prepared = computed(() => prepareOnlineImport(srvImportBytes.value ?? new TextEncoder().encode(srvImportText.value)))
 const srvSourceBytes = computed(() => prepared.value.bytes)
@@ -385,6 +384,7 @@ type Preview = Awaited<ReturnType<typeof platformApi.previewOpenApi>>
 const preview = ref<Preview | null>(null)
 const previewing = ref(false)
 const changeGroups = { add: '新增', update: '更新', keep: '保留' } as const
+const fieldChangeLabels = { removed: '将删除', incompatible: '可能不兼容', retained: '保留现值', updated: '更新' }
 const blocked = computed(() => !!preview.value?.losses.some(l => l.severity.toLowerCase() === 'blocked'))
 let previewSeq = 0
 let reviewedInstance = ''
@@ -614,53 +614,12 @@ function onSrvImport(): void {
   void runSrvImport(false, confirmed)
 }
 
-async function onSrvExport(): Promise<void> {
-  if (!srvOnline.value || !srvCanRead.value) {
-    ui.toast('当前账号没有导出该项目文档的权限')
-    return
-  }
-  const pid = platform.projectId
-  const lid = platform.lineId
-  if (!pid || !lid) {
-    ui.toast('请先在项目设置选择项目与协作线')
-    return
-  }
-  if (srvExporting.value) return
-  srvExporting.value = true
-  srvExportError.value = null
-  const release = platform.beginPending()
-  try {
-    const file = await platformApi.exportOpenApi(pid, lid, srvExportFormat.value)
-    srvExportResult.value = file
-    const blob = new Blob([file.body], { type: file.contentType || 'application/octet-stream' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = file.filename
-    document.body.appendChild(a)
-    a.click()
-    a.remove()
-    setTimeout(() => URL.revokeObjectURL(url), 1000)
-    ui.toast(
-      `已下载 ${file.filename}${file.warnings ? `（请核对导出提示 ${file.warnings} 条）` : ''}`,
-    )
-  } catch (err) {
-    srvExportResult.value = null
-    srvExportError.value = platform.remindError(err)
-  } finally {
-    srvExporting.value = false
-    release()
-  }
-}
-
 // 切换项目/协作线或登出：清掉当前上下文的结果与错误；幂等键仅在登出时清空，切换目标需确认新操作
 watch(
   () => [platform.isOnline, platform.projectId, platform.lineId] as const,
   ([online]) => {
     srvImportResult.value = null
-    srvExportResult.value = null
     srvImportError.value = null
-    srvExportError.value = null
     if (!online) {
       srvImportOp.value = null
       srvImportForceConfirm.value = false
@@ -727,6 +686,18 @@ const PREVIEW_LIMIT = 4000
 const PREVIEW_ROWS = 200
 
 const current = computed(() => apis.item())
+const localModels = useModels()
+const expChoices = ref<Record<string, string>>({})
+const openApiSource = computed(() => {
+  if (locationMode.value !== 'local' || direction.value !== 'export' || !expFormat.value.startsWith('openapi')) return undefined
+  const list = expScope.value === 'collection' ? apis.items : [current.value]
+  return sanitizeApisForShare(list).apis as ApiItem[]
+})
+watch(openApiSource, () => { expChoices.value = {} })
+const openApiPlan = computed(() => openApiSource.value && planOpenApiExport(openApiSource.value, {
+  keep: Object.values(expChoices.value),
+  models: localModels.models,
+}))
 /** 是否有可脱敏的 secret 变量 */
 const exportHasSecrets = ref(false)
 /** 当前预览是否已对 secret 脱敏 */
@@ -743,7 +714,7 @@ const expJson = computed<{ ok: true; value: unknown } | null>(() => {
 const curlBlocked = computed(() => ['WS', 'MCP', 'A2A'].includes(current.value.m))
 const canExport = computed(() => session.permitted('export'))
 
-const baseUrl = computed(() => project.envVar('baseUrl'))
+const baseUrl = computed(() => apis.maskRequestUrl(project.envVar('baseUrl'), apis.current))
 /** 文件名 slug：集合用 collection，接口用名字的 ASCII 摘要 */
 const expSlug = computed(() => {
   if (expScope.value === 'collection') return 'collection'
@@ -761,6 +732,8 @@ const exportSignature = computed(() =>
   JSON.stringify({
     scope: expScope.value,
     format: expFormat.value,
+    choices: expChoices.value,
+    models: openApiSource.value ? localModels.models : undefined,
     mode: expMode.value,
     exampleMode: expExampleMode.value,
     current: expScope.value === 'current' ? current.value : null,
@@ -855,15 +828,27 @@ function onGenerate(mode: 'share' | 'backup'): void {
   } else if (expFormat.value.startsWith('openapi')) {
     result = exportOpenApi(safeList as ApiItem[], {
       format: expFormat.value === 'openapi-yaml' ? 'yaml' : 'json',
+      keep: Object.values(expChoices.value),
+      models: localModels.models,
       title,
       baseUrl: baseUrl.value,
     })
+    if (!result.text) {
+      expResult.value = null
+      ui.toast(result.warnings[0] ?? '请先核对冲突与损失清单')
+      return
+    }
   } else if (expFormat.value === 'postman') {
     result = exportPostman(safeList as ApiItem[], { title, baseUrl: baseUrl.value })
   } else if (expFormat.value === 'curl') {
-    const safeCurrent = sanitizeApiForShare(current.value).api as ApiItem
-    const safeResolve = (s: string): string => s.replace(/\{\{\s*baseUrl\s*\}\}/gi, baseUrl.value)
-    result = { text: buildCurl(safeCurrent, safeResolve), warnings: CURL_LOSS_NOTES, skipped: [] }
+    const template = apis.curlTemplate()
+    if (!template) {
+      expResult.value = null
+      return
+    }
+    const warnings = [...CURL_LOSS_NOTES, '请自行填写凭据占位符']
+    if (template.file) warnings.push('未包含原始文件，请将 {{FILE}} 替换为自己的文件路径')
+    result = { text: template.command, warnings, skipped: [] }
   } else {
     // Markdown：仅使用已保存的响应示例（默认示例优先或导出全部），无示例明确留空
     if (expScope.value === 'current') {
@@ -908,7 +893,7 @@ function onGenerate(mode: 'share' | 'backup'): void {
   const filename = `specferry-${expSlug.value}-${today()}.${fmt?.ext ?? 'txt'}`
   expResult.value = { ...result, text: finalText, filename }
   expSig.value = exportSignature.value
-  const skippedNote = result.skipped.length ? `，跳过 ${result.skipped.length} 个非 HTTP 接口` : ''
+  const skippedNote = result.skipped.length ? `，跳过 ${result.skipped.length} 个接口` : ''
   ui.toast(`已生成${backup ? '完整备份（含明文凭据，请仅保存本机）' : '分享副本'}：${fmt?.label ?? ''}${skippedNote}`)
 }
 
@@ -1067,7 +1052,9 @@ function rowDisplayName(row: ImportPreviewRow): string {
 }
 
 /** 清掉旧预览与导入计划，避免跨格式 / 修改文本后的陈旧结果 */
+let fileGeneration = 0
 function clearImport(): void {
+  fileGeneration++
   impPreview.value = null
   impPlan.value = null
   replaceArmed.value = false
@@ -1076,7 +1063,9 @@ function clearImport(): void {
 }
 
 watch(
-  [direction, locationMode, () => workspace.root, () => workspace.activeCollectionId, () => workspace.status],
+  [direction, locationMode, impFormat, impText, dataSource.mode, () => platform.user?.userId,
+    () => platform.projectId, () => platform.lineId, () => workspace.root,
+    () => workspace.activeCollectionId, () => workspace.status],
   clearImport,
   { flush: 'sync' },
 )
@@ -1179,15 +1168,19 @@ async function onImpFile(e: Event): Promise<void> {
   const input = e.target as HTMLInputElement
   const file = input.files?.[0]
   if (!file) return
+  clearImport()
+  input.value = ''
+  impText.value = ''
+  const ticket = fileGeneration
   try {
     if (file.size > 20_000_000) throw new Error('文件超过 20 MB（如确需导入请拆分集合）')
-    impText.value = await file.text()
+    const text = await file.text()
+    if (ticket !== fileGeneration) return
+    impText.value = text
     clearImport()
     ui.toast(`已读取 ${file.name}（${(file.size / 1024 / 1024).toFixed(1)} MB），点击「解析预览」查看`)
   } catch (err) {
-    ui.toast('读取失败：' + (err instanceof Error ? err.message : '未知错误'))
-  } finally {
-    input.value = ''
+    if (ticket === fileGeneration) ui.toast('读取失败：' + (err instanceof Error ? err.message : '未知错误'))
   }
 }
 
@@ -1400,7 +1393,7 @@ const formatHelp = computed(() => {
         }
       : {
           formats: 'OpenAPI 3.1（JSON / YAML）',
-          note: '下载当前分支最新保存的接口文档。只需单个接口时，可在接口文档页导出 Markdown。',
+          note: '先检查当前分支的冲突和损失，再按已核对的版本下载。保留项目声明的 OpenAPI 3.x 版本，未声明时使用 3.0.3。',
         }
   }
   if (direction.value === 'import') {
@@ -1434,10 +1427,15 @@ const formatHelp = computed(() => {
 </script>
 
 <template>
-  <article class="page">
+  <SourceScan v-if="route.query.source==='code' && locationMode==='server' && srvCanWrite" :key="dataSource.onlineContextKey.value"
+    @imported="router.replace(route.query.from==='models'?'/models':'/api')" />
+  <article v-else class="page">
     <div class="spread">
       <div>
         <h1>导入与导出</h1>
+        <button v-if="locationMode==='server'&&srvCanWrite" class="btn" style="margin:10px 0" :disabled="srvImporting" @click="router.push('/formats?target=online&source=code')">
+          <AppIcon name="code"/>源码导入 · Java / Python
+        </button>
         <details :key="locationMode + direction" class="format-help">
           <summary>
             <span>支持{{ direction === 'import' ? '导入' : '导出' }} {{ formatHelp.formats }}</span>
@@ -1812,13 +1810,19 @@ const formatHelp = computed(() => {
           <div class="flow-choice">
             <div v-for="(label, action) in changeGroups" :key="action">
               <strong>{{ label }} {{ preview.changes.filter(c=>c.action===action).length }}</strong>
-              <p v-for="c in preview.changes.filter(c=>c.action===action)" :key="c.objectId">{{ c.kind==='operation' ? c.identity : c.kind==='settings' ? '文档设置' : (c.kind==='folder'?'目录':'数据模型')+' · '+c.identity }}</p>
+              <p v-for="c in preview.changes.filter(c=>c.action===action)" :key="c.objectId">
+                {{ c.kind==='operation' ? c.identity : c.kind==='settings' ? '文档设置' : (c.kind==='folder'?'目录':'数据模型')+' · '+c.identity }}
+                <span v-for="field in c.fieldChanges" :key="field.path" class="review-field">
+                  {{ fieldChangeLabels[field.reason] ?? '待核对' }} {{ field.path }}
+                </span>
+              </p>
             </div>
             <div><strong>冲突 {{ preview.conflicts.length }}</strong><p v-for="(c,i) in preview.conflicts" :key="i">{{ c.message || c.reason }}</p></div>
           </div>
           <p v-if="preview.warning" class="notice">{{ preview.warning }}</p>
           <p v-for="(loss,i) in preview.losses" :key="i" class="sub">{{ loss.severity }} · {{ loss.pointer }} {{ loss.reason }} {{ loss.fallback }}</p>
-          <p>更新会保留手写说明、示例和测试。请先解决冲突，再确认导入。</p>
+          <p v-if="preview.changes.some(c => !c.fieldChanges)" class="notice">服务端未提供字段明细，请先核对执行配置、目录和排序是否会被覆盖。</p>
+          <p v-else>已有对象保留执行配置、手写说明、示例、测试、目录和排序。请先核对字段变化并解决冲突。</p>
           <button class="link" :disabled="srvImporting" @click="preview=null">取消预览</button>
         </section>
         <p v-if="!srvCanWrite" class="notice">
@@ -1885,34 +1889,7 @@ const formatHelp = computed(() => {
         </template>
 
         </template>
-        <template v-else>
-        <div class="row" style="flex-wrap: wrap; gap: 8px; align-items: flex-end">
-          <label>
-            导出格式
-            <select v-model="srvExportFormat" class="field" :disabled="srvExporting">
-              <option value="json">OpenAPI 3.1 · JSON</option>
-              <option value="yaml">OpenAPI 3.1 · YAML</option>
-            </select>
-          </label>
-          <button
-            class="btn"
-            :disabled="!srvCanRead || srvExporting || !platform.lineId"
-            @click="onSrvExport"
-          >
-            <AppIcon name="download" :size="15" />{{ srvExporting ? '下载中…' : '下载文档' }}
-          </button>
-        </div>
-        <p v-if="!srvCanRead" class="notice">
-          当前账号没有导出该项目文档的权限。
-        </p>
-        <PlatformErrorBox :info="srvExportError" />
-        <div v-if="srvExportResult" class="notice ok">
-          已下载 <code>{{ srvExportResult.filename }}</code>
-          <span v-if="srvExportResult.warnings > 0">
-            · 有 {{ srvExportResult.warnings }} 条转换提示，请核对导出内容。
-          </span>
-        </div>
-      </template>
+        <OnlineOpenApiExport v-else />
       </template>
     </div>
 
@@ -1981,6 +1958,15 @@ const formatHelp = computed(() => {
         分享副本默认脱敏：Bearer / Basic / API Key / Cookie / 敏感头 / 敏感请求体字段替换为
         <code>{{ SHARE_SECRET_PLACEHOLDER }}</code>，已标记 secret 变量替换为掩码占位；完整备份仅在明确选择并二次确认后保留原值（仅保存于本机）。
       </p>
+      <template v-if="openApiPlan">
+        <OpenApiChoices v-model="expChoices" :conflicts="openApiPlan.conflicts" />
+        <div v-if="openApiPlan.skipped.length || openApiPlan.blocked.length || openApiPlan.warnings.length" class="notice" role="status">
+          <strong>损失清单</strong>
+          <p v-for="(line, i) in openApiPlan.blocked" :key="'b'+i">待解决 · {{ line }}</p>
+          <p v-for="(line, i) in openApiPlan.skipped" :key="'s'+i">不导出 · {{ line }}</p>
+          <p v-for="(line, i) in openApiPlan.warnings" :key="'w'+i">{{ line }}</p>
+        </div>
+      </template>
       <div v-if="expMode === 'share' && (expShareAudit.masked.length || expShareAudit.risks.length)" class="notice">
         <b>分享脱敏清单（生成前将再次确认）</b>
         <div class="sub" style="white-space: normal">
@@ -2007,7 +1993,7 @@ const formatHelp = computed(() => {
         仅适用于本机离线备份；导出前需勾选上方确认并再次确认风险。分享请切回「分享副本」。
       </div>
       <div class="actions" style="justify-content: flex-start">
-        <button class="btn primary" :disabled="!canExport" title="生成转换预览" @click="requestGenerate">
+        <button class="btn primary" :disabled="!canExport || !!openApiPlan?.blocked.length" title="生成转换预览" @click="requestGenerate">
           <AppIcon name="file-search" :size="15" />生成
         </button>
         <template v-if="expResult?.text">
@@ -2117,6 +2103,7 @@ const formatHelp = computed(() => {
 .flow-choice { display:grid; grid-template-columns: repeat(auto-fit,minmax(min(100%, 150px),1fr)); gap:12px; margin-block:12px }
 .flow-choice > * { min-width:0; overflow-wrap:anywhere }
 .review-plan { margin-block:12px; overflow-wrap:anywhere }
+.review-field { display:block; margin-top:4px; font-size:12px; overflow-wrap:anywhere }
 .review-target { position:sticky; top:0; z-index:1; padding:10px 12px; background:var(--light); border-left:3px solid var(--accent); }
 .review-plan .flow-choice { max-height: 36vh; overflow:auto; padding:12px; border:1px solid var(--line); border-radius:8px }
 </style>

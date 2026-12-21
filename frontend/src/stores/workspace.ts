@@ -42,6 +42,9 @@ import {
   storeSecretSync,
 } from '@/secrets'
 import { isPlaceholderSecretValue } from '@/vars/mask'
+import {
+  sanitizeApisForShare, sanitizeCollectionConfigSeg, sanitizeEnvsForShare, sanitizeVariableRows,
+} from '@/vars/sanitize'
 import WorkspaceConflictDialog from '@/components/domain/WorkspaceConflictDialog.vue'
 
 const MANIFEST_FILE = 'specferry.workspace.json'
@@ -2063,7 +2066,12 @@ export const useWorkspace = defineStore('workspace', () => {
     return true
   }
 
-  async function exportCollectionJson(id: string): Promise<string> {
+  function exportCollectionJson(id: string): Promise<string> {
+    return collectionBundle(id, false)
+  }
+
+  // Only the dedicated local recovery flow preserves unsaved credentials.
+  async function collectionBundle(id: string, recovery: boolean): Promise<string> {
     const targetId = id || activeCollectionId.value
     if (!targetId) return ''
     try {
@@ -2081,10 +2089,15 @@ export const useWorkspace = defineStore('workspace', () => {
             id: targetId,
             name: meta?.name || snap.collection.name || targetId,
             description: meta?.description || snap.collection.description || '',
-            collection: collectionSecretsToRefs(snap.collection, { scope: targetId }),
-            apis: snap.items,
-            environments: { envs: envSnap.envs, envIndex: envSnap.envIndex },
-            globalVars: envSnap.globalVars,
+            redacted: !recovery,
+            collection: recovery ? collectionSecretsToRefs(snap.collection, { scope: targetId })
+              : sanitizeCollectionConfigSeg(snap.collection, 'collection'),
+            apis: recovery ? snap.items : sanitizeApisForShare(snap.items).apis,
+            environments: {
+              envs: recovery ? envSnap.envs : sanitizeEnvsForShare(envSnap.envs),
+              envIndex: envSnap.envIndex,
+            },
+            globalVars: recovery ? envSnap.globalVars : sanitizeVariableRows(envSnap.globalVars),
           },
           null,
           2,
@@ -2103,10 +2116,11 @@ export const useWorkspace = defineStore('workspace', () => {
               id: targetId,
               name: parsed.data.collection.name || targetId,
               description: parsed.data.collection.description || '',
-              collection: parsed.data.collection,
-              apis: parsed.data.items,
-              environments: { envs: parsed.data.envs, envIndex: parsed.data.envIndex },
-              globalVars: parsed.data.globalVars,
+              redacted: true,
+              collection: sanitizeCollectionConfigSeg(parsed.data.collection, 'collection'),
+              apis: sanitizeApisForShare(parsed.data.items).apis,
+              environments: { envs: sanitizeEnvsForShare(parsed.data.envs), envIndex: parsed.data.envIndex },
+              globalVars: sanitizeVariableRows(parsed.data.globalVars),
             },
             null,
             2,
@@ -2348,7 +2362,7 @@ export const useWorkspace = defineStore('workspace', () => {
   }
 
   async function saveCopy(): Promise<boolean> {
-    const content = await exportCollectionJson(activeCollectionId.value)
+    const content = await collectionBundle(activeCollectionId.value, true)
     if (!content) return false
     const base = slugId(collectionDisplayName(activeCollectionId.value) || 'collection')
     const defaultName = `${base}-copy-${new Date().toISOString().slice(0, 10)}.json`

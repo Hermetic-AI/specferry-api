@@ -25,7 +25,7 @@ const blocked = computed(() => !modeSupport.value.supported && apis.execKind !==
 const label = computed(() => {
   if (apis.loading) return '停止'
   if (isWsConnected.value) return '断开连接'
-  if (apis.sending) return '运行中'
+  if (apis.sendBlocked) return '运行中'
   if (apis.execMode === 'sim') return '模拟发送'
   return (
     ({ MCP: '调用', WS: '连接', SSE: '订阅' } as Record<string, string>)[apis.item().m] || '发送'
@@ -40,7 +40,7 @@ const title = computed(() =>
 /** 菜单项按权限过滤（原型 pop() 约定；curl/copyurl 无门槛） */
 const sendItems = computed(() =>
   [
-    session.permitted('send') && !apis.sending
+    session.permitted('send') && !apis.sendBlocked
       ? {
           key: 'send',
           label: blocked.value
@@ -69,7 +69,7 @@ function onSendMenu(k: string): void {
       type="button"
       :title="title"
       :aria-label="label"
-      :disabled="(blocked || apis.sending) && !apis.loading && !isWsConnected"
+      :disabled="(blocked || apis.sendBlocked) && !apis.loading && !isWsConnected"
       @click="isWsConnected ? apis.disconnectWs() : apis.send()"
     >
       <AppIcon :name="apis.loading ? 'square' : isWsConnected ? 'x' : 'send'" :size="16" />{{

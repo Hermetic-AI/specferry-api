@@ -6,6 +6,8 @@ export interface Binding {
   path: string
   target: Target
   key: string
+  format?: string
+  cast?: 'string' | 'number' | 'boolean' | ''
 }
 export interface Input extends Binding {
   value: string | number | boolean
@@ -22,6 +24,8 @@ export function normalizeBindings(raw: unknown): Binding[] {
     path: typeof b?.path === 'string' ? b.path : '',
     key: typeof b?.key === 'string' ? b.key : '',
     target: b?.target,
+    ...(typeof b?.format === 'string' && b.format ? { format: b.format } : {}),
+    ...(['string', 'number', 'boolean'].includes(b?.cast) ? { cast: b.cast } : {}),
   }))
 }
 function parts(path: string) {
@@ -41,7 +45,54 @@ function field(value: unknown, keys: (number | string)[]): unknown {
   }
   return value
 }
-export function issue(steps: FlowStep[]) {
+export function pathKeys(template: string) {
+  const path = template.split(/[?#]/)[0]!.replace(/^(?:(?:https?:)?\/\/[^/]+|\{\{[^}]+\}\})/i, '')
+  return path.split('/').flatMap((segment) => {
+    const match = /^(?:\{\{([\w.-]+)\}\}|\{([\w.-]+)\}|:([\w.-]+))$/.exec(segment)
+    return match ? [match[1] ?? match[2] ?? match[3]!] : []
+  })
+}
+export type DebugRange = 'single' | 'to' | 'from'
+export function debugScope(steps: FlowStep[], id: string, mode: DebugRange) {
+  const list = steps.filter((s) => s.enabled !== false)
+  const at = list.findIndex((s) => s.id === id)
+  if (at < 0) return new Set<string>()
+  const ids = new Set(
+    list
+      .filter((_, i) => (mode === 'single' ? i === at : mode === 'to' ? i <= at : i >= at))
+      .map((s) => s.id),
+  )
+  // Only earlier enabled sources can satisfy dependencies. issue() rejects invalid references.
+  for (let i = list.length - 1; i >= 0; i--) {
+    const step = list[i]!
+    if (ids.has(step.id)) for (const b of step.bindings ?? []) ids.add(b.source)
+  }
+  return ids
+}
+function formatSlot(b: Binding) {
+  const leaf = String(parts(b.path).at(-1) ?? 'value')
+  const slots = b.format?.match(/\{\{[^{}]*\}\}/g) ?? []
+  if (
+    !slots.length ||
+    slots.some((s) => s !== '{{value}}' && s !== '{{' + leaf + '}}') ||
+    /[{}\r\n]/.test(b.format!.replace(/\{\{[^{}]*\}\}/g, ''))
+  )
+    throw Error('模板请使用 {{value}} 或当前响应字段名')
+  return b.format!
+}
+function convert(b: Binding, value: Input['value']): Input['value'] {
+  if (b.cast === 'string') value = String(value)
+  if (b.cast === 'number') {
+    if (!String(value).trim() || !Number.isFinite(Number(value))) throw Error('无法转换为数字')
+    value = Number(value)
+  }
+  if (b.cast === 'boolean') {
+    if (!/^(true|false|1|0)$/i.test(String(value))) throw Error('无法转换为布尔值')
+    value = /^(true|1)$/i.test(String(value))
+  }
+  return b.format ? formatSlot(b).replace(/\{\{[^{}]*\}\}/g, () => String(value)) : value
+}
+export function issue<T extends FlowStep>(steps: T[], urlOf?: (step: T) => string | undefined) {
   const seen = new Set<string>()
   for (const [i, s] of steps.entries()) {
     if (s.enabled === false) continue
@@ -55,6 +106,9 @@ export function issue(steps: FlowStep[]) {
           !b.key.trim()
         )
           throw Error('请填写目标或条件值')
+        if (!isCondition(b) && b.format) formatSlot(b)
+        if (b.target === 'path' && urlOf && !pathKeys(urlOf(s) ?? '').includes(b.key))
+          throw Error('当前接口路径中没有参数 ' + b.key)
         if (b.target === 'body' && !parts(b.key).length) throw Error('请指定请求体字段')
         if (b.target === 'path' && !/^[\w.-]+$/.test(b.key)) throw Error('路径参数名称无效')
         if (
@@ -76,7 +130,11 @@ export function issue(steps: FlowStep[]) {
   }
   return ''
 }
-export function resolveInputs(bindings: Binding[], outputs: Map<string, unknown>): Input[] | null {
+export function resolveInputs(
+  bindings: Binding[],
+  outputs: Map<string, unknown>,
+  maskValues?: string[],
+): Input[] | null {
   const inputs: Input[] = []
   for (const b of [...bindings].sort((a, b) => Number(isCondition(b)) - Number(isCondition(a)))) {
     const value = field(outputs.get(b.source), parts(b.path))
@@ -87,7 +145,11 @@ export function resolveInputs(bindings: Binding[], outputs: Map<string, unknown>
       throw Error('上游没有可用的单值字段 ' + b.path)
     if (isCondition(b)) {
       if ((String(value) === b.key) !== (b.target === 'equals')) return null
-    } else inputs.push({ ...b, value })
+    } else {
+      const converted = convert(b, value)
+      if (converted !== value) maskValues?.push(String(value))
+      inputs.push({ ...b, value: converted })
+    }
   }
   return inputs
 }

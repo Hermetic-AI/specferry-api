@@ -24,6 +24,7 @@ import {
   writeState,
 } from '@/storage/persist'
 import { isPlaceholderSecretValue, SECRET_MASK } from '@/vars/mask'
+import { displayUrl, sensitiveVariableKeys, sanitizeApiForShare } from '@/vars/sanitize'
 import {
   SECRET_REF_PREFIX,
   apiSecretFieldsToRefs,
@@ -499,22 +500,24 @@ export const useProject = defineStore('project', () => {
     return 'env-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 6)
   }
 
-  /** 导出环境 JSON：默认仅对 secret 变量输出占位值（includeSecrets=true 才输出明文） */
+  /** 默认隐藏敏感变量和地址内的凭据。 */
   function exportEnvsJson(includeSecrets = false): string {
     const data = {
       format: 'specferry-env',
       version: 1,
       exportedAt: new Date().toISOString(),
-      envs: envs.value.map((e) => ({
-        name: e.name,
-        vars: e.vars.map((v) => ({
+      envs: envs.value.map((e) => {
+        const sensitive = sensitiveVariableKeys(e.vars)
+        const vars = e.vars.map((v) => ({
           key: v.key,
-          value: !includeSecrets && v.secret && v.value ? SECRET_MASK : v.value,
+          value: includeSecrets ? v.value
+            : sensitive.has(v.key) && v.value ? SECRET_MASK : displayUrl(v.value),
           secret: !!v.secret,
           enabled: v.enabled !== false,
           note: v.note ?? '',
-        })),
-      })),
+        }))
+        return { name: e.name, vars }
+      }),
     }
     return JSON.stringify(data, null, 2)
   }
@@ -1250,7 +1253,7 @@ export const useProject = defineStore('project', () => {
   /** Markdown 源文件（原型 md()）：仅使用已保存的响应示例（默认示例优先），无示例明确留空 */
   function markdown(): string {
     const a = apis()
-    const x = a.item()
+    const x = sanitizeApiForShare(a.item()).api as ReturnType<typeof a.item>
     const ex = pickExample(x)
     return apiMarkdown(x, {
       summary: summary(),

@@ -6,8 +6,8 @@ import jakarta.validation.constraints.Size;
 /**
  * 创建项目请求体（P1-03）。
  *
- * <p>{@code workspaceId} 可空：为空时取当前用户第一个 ACTIVE 成员空间（优先 default 空间）；
- * 传入时必须校验当前用户是该空间的 ACTIVE 成员。
+ * <p>{@code workspaceId} 可空：为空时取当前用户第一个可管理的有效空间（优先 default 空间）；
+ * 传入时必须校验当前用户是该空间的有效管理员。
  *
  * @param workspaceId 所属空间 ID（可空）
  * @param slug        项目 slug（空间内唯一）

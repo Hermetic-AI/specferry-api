@@ -111,6 +111,10 @@ test('桌面端未登录使用本地，登录和恢复会话使用在线，退�
 
 test('检查连接有明确结果，断线时清除旧版本信息，恢复后仍未登录', async ({ page }) => {
   const state = await loginPage(page)
+  const details = page.getByRole('button', { name: '服务已连接 · 未登录' })
+  await expect(page.getByText(/服务端 test/)).toBeHidden()
+  await details.click()
+  await expect(page.getByText(/服务端 test/)).toBeVisible()
   const check = page.getByRole('button', { name: '检查连接' })
   state.service = false
   await check.click()
@@ -120,6 +124,32 @@ test('检查连接有明确结果，断线时清除旧版本信息，恢复后�
   await check.click()
   await expect(page.getByText(/检查通过.*ms/)).toBeVisible()
   await expect(page.getByText('服务已连接 · 未登录')).toBeVisible()
+  expect(state.submitted).toBe(0)
+})
+
+test('窄屏可切换登录与注册，密码可见状态独立且提交后隐藏', async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 812 })
+  const state = await loginPage(page)
+  const password = page.getByLabel('密码', { exact: true })
+  await password.fill('test-only')
+  await page.getByRole('button', { name: '显示密码' }).click()
+  await expect(password).toHaveAttribute('type', 'text')
+  await page.getByRole('button', { name: '注册账号' }).click()
+  await expect(password).toHaveAttribute('type', 'password')
+  await expect(password).toHaveValue('')
+  await page.getByLabel('用户名').fill('fixture-test')
+  await password.fill('test-only')
+  const confirm = page.getByLabel('确认密码', { exact: true })
+  await confirm.fill('different')
+  await page.getByRole('button', { name: '显示确认密码' }).click()
+  await expect(confirm).toHaveAttribute('type', 'text')
+  await expect(password).toHaveAttribute('type', 'password')
+  await page.getByRole('button', { name: '注册并登录' }).click()
+  await expect(page.getByRole('alert')).toContainText('两次输入的密码不一致')
+  await expect(confirm).toHaveAttribute('type', 'password')
+  await page.getByRole('button', { name: '返回登录' }).click()
+  await expect(page.getByRole('alert')).toHaveCount(0)
+  await expect(password).toHaveValue('')
   expect(state.submitted).toBe(0)
 })
 

@@ -147,7 +147,7 @@ export interface TargetGroup {
   /** 去重后的方法列表（保持出现顺序） */
   methods: string[]
   /** 组内请求名（含方法，供展开清单） */
-  items: { name: string; method: string }[]
+  items: { name: string; method: string; write: boolean }[]
 }
 
 /** 把解析结果按 origin 分组（纯展示聚合） */
@@ -174,7 +174,7 @@ export function groupTargets(targets: RequestTarget[]): TargetGroup[] {
     if (t.methodIsWrite) g.writes += 1
     else g.reads += 1
     if (!g.methods.includes(t.method)) g.methods.push(t.method)
-    g.items.push({ name: t.name, method: t.method })
+    g.items.push({ name: t.name, method: t.method, write: t.methodIsWrite })
   }
   return groups
 }

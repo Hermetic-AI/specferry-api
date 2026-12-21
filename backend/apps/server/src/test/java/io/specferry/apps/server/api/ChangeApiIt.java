@@ -38,6 +38,7 @@ import static org.hamcrest.Matchers.containsString;
 import static org.hamcrest.Matchers.matchesPattern;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.user;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -147,6 +148,53 @@ class ChangeApiIt {
                 + ",\"changes\":[{\"op\":\"upsert\",\"object\":{\"irVersion\":1,\"id\":\""
                 + objectId.value()
                 + "\",\"kind\":\"document\",\"parentId\":null,\"orderKey\":\"0001\",\"title\":\"示例接口文档\"}}]}";
+    }
+
+    @Test
+    void assistantReadsOnlyTheGrantedLineAndRequiresCsrf() throws Exception {
+        ObjectId project = ObjectId.newId();
+        seedProject(project);
+        String line = ObjectId.newId().value();
+        String id = ObjectId.newId().value();
+        String body = """
+                {"expectedRev":0,"changes":[{"op":"upsert","object":{"irVersion":1,"id":"%s",
+                "kind":"operation","parentId":null,"orderKey":"0001","protocol":"http",
+                "contract":{"method":"GET","path":"/orders","responses":{"200":{"description":"OK"}}},
+                "manual":{"summary":"查询订单"}}}]}
+                """.formatted(id);
+        mvc.perform(post(ChangeController.PATH, project.value(), line).with(csrf())
+                        .header(ChangeController.IDEMPOTENCY_KEY_HEADER, UUID.randomUUID().toString())
+                        .contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isOk());
+        String assistant = "/api/v1/projects/" + project.value() + "/lines/" + line + "/assistant";
+        String context = assistant + "/context";
+        mvc.perform(get(context).param("rev", "1").param("objectId", id))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.mode").value("search"))
+                .andExpect(jsonPath("$.rev").value(1)).andExpect(jsonPath("$.examples[0]").value("查询订单"))
+                .andExpect(jsonPath("$.examples[1]").value("GET /orders"));
+        mvc.perform(get(context).param("rev", "0")).andExpect(status().isUnprocessableEntity());
+        mvc.perform(get(context).param("rev", "1").param("objectId", ObjectId.newId().value()))
+                .andExpect(status().isUnprocessableEntity());
+        String path = assistant + "/ask";
+        String question = "{\"question\":\"订单\",\"rev\":1,\"mode\":\"search\"}";
+        mvc.perform(post(path).contentType(MediaType.APPLICATION_JSON).content(question))
+                .andExpect(status().isForbidden());
+        mvc.perform(post(path).with(csrf()).contentType(MediaType.APPLICATION_JSON).content(question))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.mode").value("search"))
+                .andExpect(jsonPath("$.sources[0].id").value(id)).andExpect(jsonPath("$.sources[0].path").value("/orders"));
+        mvc.perform(post(path).with(csrf()).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"question\":\"订单\",\"rev\":0}"))
+                .andExpect(status().isUnprocessableEntity());
+        jdbc.update("DELETE FROM " + AuthSchema.TABLE_ROLE_ACTION + " WHERE role_id=? AND action=?",
+                uuidBytes(ROLE_ID), Action.CONTRACT_READ.code());
+        try {
+            mvc.perform(get(context).param("rev", "1")).andExpect(status().isForbidden());
+            mvc.perform(post(path).with(csrf()).contentType(MediaType.APPLICATION_JSON).content(question))
+                    .andExpect(status().isForbidden());
+        } finally {
+            jdbc.update("INSERT INTO " + AuthSchema.TABLE_ROLE_ACTION + "(role_id, action) VALUES (?, ?)",
+                    uuidBytes(ROLE_ID), Action.CONTRACT_READ.code());
+        }
     }
 
     @Test

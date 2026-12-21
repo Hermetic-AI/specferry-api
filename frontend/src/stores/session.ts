@@ -38,7 +38,7 @@ export const accessMatrix: Record<Role, string> = {
   只读访客: 'read',
 }
 
-/** 目的地（原型 destinations：11 个项目页面，含导航图标与分组标签） */
+/** 目的地（原型 destinations：项目页面，含导航图标与分组标签） */
 export interface Destination {
   key: string
   icon: string
@@ -50,6 +50,7 @@ export const destinations: Destination[] = [
   { key: 'api', icon: 'book-open', name: '接口文档', right: 'read', group: '浏览' },
   { key: 'catalog', icon: 'blocks', name: '协议中心', right: 'read', group: '浏览' },
   { key: 'models', icon: 'braces', name: '数据模型', right: 'read', group: '浏览' },
+  { key: 'canvas', icon: 'workflow', name: '接口画布', right: 'test', group: '协作' },
   { key: 'test', icon: 'flask-conical', name: '自动化测试', right: 'test', group: '协作' },
   { key: 'docs', icon: 'pencil', name: '文档管理', right: 'editDoc', group: '协作' },
   { key: 'sync', icon: 'git-branch', name: '版本与同步', right: 'sync', group: '协作' },
@@ -67,13 +68,13 @@ export const destinations: Destination[] = [
 ]
 
 /** Web 顶栏与桌面侧栏共用直达页，其余页面只在项目菜单中提供。 */
-export const topSections: readonly string[] = ['api', 'catalog', 'models']
+export const topSections: readonly string[] = ['api', 'catalog', 'models', 'canvas']
 export const standalone: readonly string[] = ['docs', 'sync', 'history', 'formats', 'envs', 'team', 'settings','projects']
-export type SideSection = 'tree' | 'models' | 'test' | 'none'
+export type SideSection = 'tree' | 'test' | 'none'
 export function sideSection(k: string): SideSection {
   if (k === 'catalog') return 'none' // 协议中心：内容即全量清单，不再侧栏
   if (k === 'collection' || k === 'login') return 'none' // 集合设置：独立页面，自带分组导航
-  if (k === 'models') return 'models' // 数据模型：模型清单
+  if (k === 'models' || k === 'canvas') return 'none' // 工作区自带目录
   if (k === 'test') return 'test' // 自动化测试：场景清单
   if (standalone.includes(k)) return 'none'
   return 'tree' // 接口文档 / 文档管理共用接口集合树
@@ -192,6 +193,7 @@ export const useSession = defineStore('session', () => {
         case 'sync':
           return p.can('project.sync')
         // F-01：测试 / 历史 / 环境操作本地数据，在线模式保持可达
+        case 'canvas':
         case 'test':
           return can('test')
         case 'history':

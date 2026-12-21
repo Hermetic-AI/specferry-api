@@ -29,13 +29,10 @@ public class WorkspaceManagementService {
     // 项目级管理员没有空间管理权。过期、停用及已删除空间均不参与管理目录。
     private static final String SPACES = """
             SELECT w.id, w.slug, COALESCE(w.display_name, w.slug) label, w.state,
-              EXISTS (SELECT 1 FROM role_binding b JOIN role r ON r.id=b.role_id AND r.workspace_id=w.id
-                      WHERE b.workspace_id=w.id AND b.subject_type='user' AND b.subject_id=m.user_id
-                        AND b.scope_type='workspace' AND b.scope_id=w.id AND r.code='admin' AND r.builtin=TRUE
-                        AND (b.expires_at IS NULL OR b.expires_at>UTC_TIMESTAMP(6))) AS manager
-            FROM workspace w JOIN workspace_member m ON m.workspace_id=w.id
-            WHERE m.user_id=? AND m.state='ACTIVE' AND w.state IN ('ACTIVE','ARCHIVED')
-            """;
+              %s AS manager
+            FROM workspace w JOIN workspace_member wm ON wm.workspace_id=w.id
+            WHERE wm.user_id=? AND wm.state='ACTIVE' AND w.state IN ('ACTIVE','ARCHIVED')
+            """.formatted(WorkspaceRoles.IS_ADMIN);
     private static final String PROJECTS = """
             SELECT p.id, p.slug, COALESCE(p.display_name, p.slug) label, p.state,
                    (p.owner_id=? OR MAX(IF(a.action='member.manage', 1, 0))) AS manager,
@@ -119,13 +116,21 @@ public class WorkspaceManagementService {
         db().queryForObject("SELECT id FROM user_account WHERE id=? FOR UPDATE", byte[].class, user);
         if (db().queryForList("SELECT 1 FROM workspace_member m JOIN workspace w ON w.id=m.workspace_id"
                 + " WHERE m.user_id=? AND m.state='ACTIVE' AND w.state='ACTIVE' LIMIT 1", user).isEmpty()) {
-            create(name, "个人空间", "personal-" + java.util.UUID.randomUUID());
+            insertSpace(ObjectId.fromBytes(user), "个人空间", "personal-" + java.util.UUID.randomUUID());
         }
     }
 
     @Transactional
     public Space create(String name, String displayName, String slug) {
         ObjectId actor = actor(name);
+        if (spaces(" AND w.state='ACTIVE' AND " + WorkspaceRoles.IS_ADMIN + " LIMIT 1 FOR UPDATE",
+                actor.toBytes()).isEmpty()) {
+            throw new AccessDeniedException("仅有效空间的管理员可新建空间");
+        }
+        return insertSpace(actor, displayName, slug);
+    }
+
+    private Space insertSpace(ObjectId actor, String displayName, String slug) {
         ObjectId id = ObjectId.newId();
         if ("default".equals(slug)) throw new WorkspaceConflictException("default 为保留标识");
         try {
@@ -166,7 +171,7 @@ public class WorkspaceManagementService {
                     id.toBytes()).isEmpty()) throw new WorkspaceConflictException("请先归档空间内全部项目");
         } else {
             if (!"ARCHIVED".equals(space.state())) throw new WorkspaceConflictException("请先归档空间");
-            if ("DELETED".equals(state) && !db().queryForList("SELECT id FROM project WHERE workspace_id=? LIMIT 1 FOR UPDATE",
+            if ("DELETED".equals(state) && !db().queryForList("SELECT id FROM project WHERE workspace_id=? AND state<>'DELETED' LIMIT 1 FOR UPDATE",
                     id.toBytes()).isEmpty()) throw new WorkspaceConflictException("空间仍包含项目，无法删除");
         }
         if ("DELETED".equals(state)) {

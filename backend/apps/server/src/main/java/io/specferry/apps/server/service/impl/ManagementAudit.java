@@ -23,6 +23,7 @@ final class ManagementAudit {
     static final String ACTION_PROJECT_CREATE = "project.create";
     static final String ACTION_PROJECT_UPDATE = "project.update";
     static final String ACTION_PROJECT_ARCHIVE = "project.archive";
+    static final String ACTION_PROJECT_DELETE = "project.delete";
     static final String ACTION_PROJECT_RESTORE = "project.restore";
     static final String ACTION_LINE_CREATE = "line.create";
     static final String ACTION_LINE_RENAME = "line.rename";

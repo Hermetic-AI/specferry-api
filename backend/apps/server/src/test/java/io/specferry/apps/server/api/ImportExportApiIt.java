@@ -2,10 +2,12 @@ package io.specferry.apps.server.api;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.specferry.apps.server.auth.AuthController;
 import io.specferry.apps.server.api.ProjectController;
 import io.specferry.apps.server.auth.AuthSchema;
 import io.specferry.core.model.ObjectId;
+import io.specferry.core.model.ObjectKind;
 import io.specferry.core.model.revision.RevisionStore;
 import io.specferry.core.model.revision.StoredObject;
 import io.specferry.core.policy.Action;
@@ -187,14 +189,174 @@ class ImportExportApiIt {
 
     private org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder reviewed(
             ObjectId project, String line, LoginSession admin, byte[] document) throws Exception {
+        JsonNode plan = preview(project, line, admin, document);
+        return post(ImportExportController.PATH_IMPORT, project.value(), line)
+                .queryParam("expectedRev", plan.get("baseRev").asText())
+                .queryParam("planToken", plan.get("planToken").asText());
+    }
+
+    private JsonNode preview(ObjectId project, String line, LoginSession admin, byte[] document) throws Exception {
         MvcResult preview = mvc.perform(post(ImportExportController.PATH_IMPORT_PREVIEW, project.value(), line)
                         .session(admin.session()).cookie(new Cookie(CSRF_COOKIE, admin.csrf()))
                         .header(CSRF_HEADER, admin.csrf()).contentType(MediaType.APPLICATION_JSON).content(document))
                 .andExpect(status().isOk()).andReturn();
-        JsonNode plan = MAPPER.readTree(preview.getResponse().getContentAsByteArray());
-        return post(ImportExportController.PATH_IMPORT, project.value(), line)
-                .queryParam("expectedRev", plan.get("baseRev").asText())
-                .queryParam("planToken", plan.get("planToken").asText());
+        return MAPPER.readTree(preview.getResponse().getContentAsByteArray());
+    }
+
+    @Test
+    void reimportPreservesLocalFieldsAndPlacementUntilAContractFieldChanges() throws Exception {
+        ObjectId project = ObjectId.newId(), line = ObjectId.newId();
+        seedProject(project);
+        LoginSession admin = login(ADMIN_USERNAME, ADMIN_PASSWORD);
+        byte[] initial = fixtureBytes();
+        mvc.perform(importRequest(project, line, admin, initial, true, UUID.randomUUID()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.rev").value(1));
+        StoredObject operation = revisionStore.loadAll(project, line).stream()
+                .filter(o -> o.kind() == ObjectKind.OPERATION).findFirst().orElseThrow();
+        assertThat(operation.parentId()).isNotNull();
+        ObjectNode local = operation.payload().deepCopy();
+        local.putObject("execution").put("authRef", "secret:fixture-reader").put("timeout", 1800);
+        local.putObject("manual").put("description", "人工维护");
+        local.putArray("examples").addObject().put("name", "人工示例");
+        local.putArray("tests").addObject().put("name", "人工断言");
+        local.put("localNote", "扩展字段");
+        ((ObjectNode) local.get("contract")).put("x-local", true);
+        editOperation(project, line, admin, operation.id(), null, "00009999", local);
+        List<StoredObject> before = revisionStore.loadAll(project, line);
+        JsonNode plan = preview(project, line.value(), admin, initial);
+        assertThat(plan.path("baseRev").asLong()).isEqualTo(2);
+        for (JsonNode change : plan.path("changes")) {
+            assertThat(change.path("action").asText()).isEqualTo("keep");
+            if ("operation".equals(change.path("kind").asText())) {
+                assertThat(change.path("objectId").asText()).isEqualTo(operation.id().value());
+                assertThat(change.path("fieldChanges").findValuesAsText("path"))
+                        .containsExactlyInAnyOrder("/parentId", "/orderKey");
+            }
+        }
+        mvc.perform(importRequest(project, line, admin, initial, true, UUID.randomUUID()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.rev").value(2))
+                .andExpect(jsonPath("$.noop").value(true));
+        assertThat(revisionStore.loadAll(project, line)).containsExactlyInAnyOrderElementsOf(before);
+
+        JsonNode doc = MAPPER.readTree(initial);
+        ((ObjectNode) doc.at("/paths/~1orders~1{id}/get/responses/200")).put("description", "新响应");
+        byte[] updated = MAPPER.writeValueAsBytes(doc);
+        var request = importRequest(project, line, admin, updated, true, UUID.randomUUID());
+        mvc.perform(request).andExpect(status().isOk()).andExpect(jsonPath("$.rev").value(3));
+        mvc.perform(request).andExpect(status().isOk()).andExpect(jsonPath("$.replay").value(true))
+                .andExpect(jsonPath("$.rev").value(3));
+        var expected = local.deepCopy();
+        ((ObjectNode) expected.at("/contract/responses/200")).put("description", "新响应");
+        StoredObject actual = revisionStore.loadByIds(project, line, java.util.Set.of(operation.id())).get(0);
+        assertThat(actual.payload()).isEqualTo(expected);
+        assertThat(actual.orderKey()).isEqualTo("00009999");
+        assertThat(actual.parentId()).isNull();
+        assertThat(revisionStore.loadAtRevision(project, line, 2)).containsExactlyInAnyOrderElementsOf(before);
+    }
+
+    @Test
+    void reimportTracksOperationIdAndSecurityWithoutChangingObjectId() throws Exception {
+        ObjectId project = ObjectId.newId(), line = ObjectId.newId();
+        seedProject(project);
+        LoginSession admin = login(ADMIN_USERNAME, ADMIN_PASSWORD);
+        JsonNode doc = MAPPER.readTree(fixtureBytes());
+        var get = (ObjectNode) doc.at("/paths/~1orders~1{id}/get");
+        get.put("operationId", "readOrder");
+        get.putArray("security").addObject().putArray("bearerAuth");
+        mvc.perform(importRequest(project, line, admin, MAPPER.writeValueAsBytes(doc), true, UUID.randomUUID()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.rev").value(1));
+        StoredObject original = revisionStore.loadAll(project, line).stream()
+                .filter(o -> o.kind() == ObjectKind.OPERATION).findFirst().orElseThrow();
+        get.put("operationId", "getOrder");
+        get.remove("security");
+        byte[] updated = MAPPER.writeValueAsBytes(doc);
+        JsonNode plan = preview(project, line.value(), admin, updated);
+        assertThat(plan.path("changes").findValuesAsText("path"))
+                .contains("/contract/operationId", "/contract/security");
+        mvc.perform(importRequest(project, line, admin, updated, true, UUID.randomUUID()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.rev").value(2));
+        var expected = original.payload().deepCopy();
+        ((ObjectNode) expected.get("contract")).put("operationId", "getOrder").remove("security");
+        assertThat(revisionStore.loadByIds(project, line, java.util.Set.of(original.id())).get(0).payload())
+                .isEqualTo(expected);
+        mvc.perform(importRequest(project, line, admin, updated, true, UUID.randomUUID()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.rev").value(2))
+                .andExpect(jsonPath("$.noop").value(true));
+    }
+
+    private void editOperation(ObjectId project, ObjectId line, LoginSession admin, ObjectId id,
+            ObjectId parent, String orderKey, ObjectNode payload) throws Exception {
+        ObjectNode edit = MAPPER.createObjectNode().put("expectedRev", 1);
+        edit.putArray("changes").addObject().put("op", "upsert").putObject("object")
+                .put("irVersion", 1).put("kind", "operation").put("id", id.value())
+                .put("parentId", parent == null ? null : parent.value()).put("orderKey", orderKey)
+                .setAll(payload);
+        mvc.perform(post(ChangeController.PATH, project.value(), line.value())
+                        .session(admin.session()).cookie(new Cookie(CSRF_COOKIE, admin.csrf()))
+                        .header(CSRF_HEADER, admin.csrf())
+                        .header(ChangeController.IDEMPOTENCY_KEY_HEADER, UUID.randomUUID().toString())
+                        .contentType(MediaType.APPLICATION_JSON).content(MAPPER.writeValueAsBytes(edit)))
+                .andExpect(status().isOk());
+    }
+
+    @Test
+    void reimportRejectsRemovingAnInUseSecurityScheme() throws Exception {
+        ObjectId project = ObjectId.newId(), line = ObjectId.newId();
+        seedProject(project);
+        LoginSession admin = login(ADMIN_USERNAME, ADMIN_PASSWORD);
+        var initial = fixtureBytes();
+        mvc.perform(importRequest(project, line, admin, initial, true, UUID.randomUUID()))
+                .andExpect(status().isOk());
+        var operation = revisionStore.loadAll(project, line).stream()
+                .filter(o -> o.kind() == ObjectKind.OPERATION).findFirst().orElseThrow();
+        var edited = operation.payload().deepCopy();
+        edited.putObject("execution").put("authRef", "bearerAuth");
+        editOperation(project, line, admin, operation.id(), operation.parentId(), operation.orderKey(), edited);
+        mvc.perform(importRequest(project, line, admin, initial, true, UUID.randomUUID()))
+                .andExpect(status().isOk());
+        var retained = revisionStore.loadByIds(project, line, java.util.Set.of(operation.id())).get(0);
+        assertThat(retained.payload().at("/execution/authRef").asText()).isEqualTo("bearerAuth");
+
+        var doc = (ObjectNode) MAPPER.readTree(initial);
+        ((ObjectNode) doc.path("components")).remove("securitySchemes");
+        doc.remove("security");
+        byte[] changed = MAPPER.writeValueAsBytes(doc);
+        var plan = preview(project, line.value(), admin, changed);
+        assertThat(plan.at("/conflicts/0/reason").asText()).isEqualTo("AUTH_REF_INCOMPATIBLE");
+        assertThat(plan.at("/conflicts/0/message").asText()).contains("/execution/authRef");
+        mvc.perform(importRequest(project, line, admin, changed, true, UUID.randomUUID()))
+                .andExpect(status().isUnprocessableEntity());
+        assertThat(revisionStore.head(project, line).orElseThrow().rev()).isEqualTo(2);
+    }
+
+    @Test
+    void reimportPreviewsRemovedAndIncompatiblePathsAndRejectsSwappedDocuments() throws Exception {
+        ObjectId project = ObjectId.newId(), line = ObjectId.newId();
+        seedProject(project);
+        LoginSession admin = login(ADMIN_USERNAME, ADMIN_PASSWORD);
+        var initial = fixtureBytes();
+        mvc.perform(importRequest(project, line, admin, initial, true, UUID.randomUUID()))
+                .andExpect(status().isOk());
+        var doc = MAPPER.readTree(initial);
+        ((ObjectNode) doc.at("/paths/~1orders~1{id}/get/responses")).remove("404");
+        ((ObjectNode) doc.at("/paths/~1orders~1{id}/get/responses/200/content/application~1json")).remove("schema");
+        ((ObjectNode) doc.at("/components/schemas/OrderView/properties/id")).put("type", "integer");
+        byte[] changed = MAPPER.writeValueAsBytes(doc);
+        var plan = preview(project, line.value(), admin, changed);
+        assertThat(plan.path("changes").findValuesAsText("path")).containsExactlyInAnyOrder(
+                "/contract/responses/404", "/contract/responses/200/content/application~1json/schema",
+                "/schema/properties/id/type");
+        assertThat(plan.path("changes").findValuesAsText("reason"))
+                .containsExactlyInAnyOrder("removed", "removed", "incompatible");
+        mvc.perform(importRequest(project, line, admin, initial, true, UUID.randomUUID()).content(changed))
+                .andExpect(status().isConflict());
+        mvc.perform(importRequest(project, line, admin, changed, true, UUID.randomUUID()))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.rev").value(2));
+        List<StoredObject> after = revisionStore.loadAll(project, line);
+        var operation = after.stream().filter(o -> o.kind() == ObjectKind.OPERATION).findFirst().orElseThrow();
+        assertThat(operation.payload().at("/contract/responses/404").isMissingNode()).isTrue();
+        var schema = after.stream().filter(o -> o.kind() == ObjectKind.SCHEMA).findFirst().orElseThrow();
+        assertThat(schema.payload().at("/schema/properties/id/type").asText()).isEqualTo("integer");
     }
 
     @Test

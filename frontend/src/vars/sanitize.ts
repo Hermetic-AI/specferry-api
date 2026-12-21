@@ -54,23 +54,21 @@ const SENSITIVE_HEADER_NAMES = new Set([
   'api-key',
   'apikey',
 ])
-const SENSITIVE_HEADER_RE = /(secret|token|password|passwd|pwd|api[-_]?key|authorization|cookie|credential)/i
-const SENSITIVE_PARAM_RE = /(secret|token|password|passwd|pwd|api[-_]?key|apikey|authorization|cookie|credential|private[-_]?key)/i
-const SENSITIVE_JSON_RE = /(secret|token|password|passwd|pwd|api[-_]?key|apikey|authorization|cookie|credential|private[-_]?key)/i
-const NON_SECRET_KEY_RE = /^(?:token_?type|oauth2?token_?type|token_?use|api_?key_?in|api_?key_?location|in|location|type|algorithm|alg|key_?name|username_?hint|token_?endpoint|authorization_?url)$/i
+const SENSITIVE_KEY_RE = /(secret|token|password|passwd|pwd|(?:api|private|access|auth|client)[-_ ]?key|authorization|cookie|credential|signature|session[-_]?id|(?:^|[-_])(?:auth|sig|session|jwt|sensitive)(?:$|[-_]))/i
+const NON_SECRET_KEY_RE = /^(?:token_?type|oauth2?token_?type|token_?use|api_?key_?in|api_?key_?name|api_?key_?location|in|location|type|algorithm|alg|key_?name|username_?hint|token_?endpoint|authorization_?url)$/i
 
 /** 请求头名是否属于敏感头 */
 export function isSensitiveHeaderName(name: string): boolean {
   const n = String(name ?? '').trim().toLowerCase()
   if (!n) return false
-  return SENSITIVE_HEADER_NAMES.has(n) || SENSITIVE_HEADER_RE.test(n)
+  return SENSITIVE_HEADER_NAMES.has(n) || SENSITIVE_KEY_RE.test(n)
 }
 
 /** 通用敏感键判定（JSON body / 变量名等） */
 export function isSensitiveKeyName(key: string): boolean {
   const k = String(key ?? '').trim()
   if (!k || NON_SECRET_KEY_RE.test(k)) return false
-  return SENSITIVE_JSON_RE.test(k)
+  return SENSITIVE_KEY_RE.test(k)
 }
 
 /** authConfig 字段判定：键名含 key/secret/token/password 或 Basic 用户名 */
@@ -85,7 +83,7 @@ export function isSensitiveAuthKey(key: string): boolean {
 
 /** 参数 / Cookie 键名是否敏感 */
 export function isSensitiveParamName(name: string): boolean {
-  return isSensitiveKeyName(name) || SENSITIVE_PARAM_RE.test(String(name ?? ''))
+  return isSensitiveKeyName(name)
 }
 
 function isObjectRecord(v: unknown): v is Record<string, unknown> {
@@ -182,6 +180,7 @@ function sanitizeJsonValue(
 ): unknown {
   if (Array.isArray(value))
     return value.map((v, i) => sanitizeJsonValue(v, `${basePath}[${i}]`, masked))
+  if (typeof value === 'string') return sanitizeUrlString(value, basePath, masked)
   if (!isObjectRecord(value)) return value
   const out: Record<string, unknown> = {}
   for (const [k, v] of Object.entries(value)) {
@@ -190,8 +189,10 @@ function sanitizeJsonValue(
       if (typeof v === 'string') {
         out[k] = maskLiteralString(v, p, `敏感字段 ${k}`, 'body', masked)
       } else if (v === null || v === undefined) out[k] = v
-      else if (typeof v === 'number' || typeof v === 'boolean') out[k] = v
-      else out[k] = maskDeepAllStrings(v, p, `敏感字段 ${k}`, 'body', masked)
+      else {
+        masked.push({ path: p, label: `敏感字段 ${k}`, kind: 'body' })
+        out[k] = SHARE_SECRET_PLACEHOLDER
+      }
       continue
     }
     out[k] = sanitizeJsonValue(v, p, masked)
@@ -199,27 +200,58 @@ function sanitizeJsonValue(
   return out
 }
 
-/** 脱敏 JSON 文本（解析失败原样返回） */
+/** 非 JSON 及截断内容出现凭据字段时，无法可靠判断字段边界，整段留待补填。 */
 export function sanitizeJsonText(
   text: string,
   basePath: string,
   masked: MaskedField[],
   kind = 'body',
+  mask: (value: string) => string = value => value,
 ): string {
   const t = String(text ?? '')
   if (!t.trim()) return t
-  let parsed: unknown
   try {
-    parsed = JSON.parse(t)
+    JSON.parse(t)
   } catch {
-    return t
+    if (SENSITIVE_KEY_RE.test(stripSafeExpressions(t)) || /\b(?:Basic|Bearer)\s+\S/i.test(t)) {
+      masked.push({ path: basePath, label: '含敏感字段的非 JSON 内容', kind })
+      return SHARE_SECRET_PLACEHOLDER
+    }
+    return mask(t)
   }
-  const before = masked.length
-  const clean = sanitizeJsonValue(parsed, basePath, masked)
-  if (masked.length > before)
-    for (let i = before; i < masked.length; i++) masked[i]!.kind = kind
-  const pretty = /\n/.test(t) ? JSON.stringify(clean, null, 2) : JSON.stringify(clean)
-  return pretty
+  // Only rewrite values in validated JSON. A parse/stringify round trip would
+  // round large order IDs, remove duplicate keys and reorder numeric keys.
+  const tokens = /"(?:\\.|[^"\\])*"(?:\s*:)?|[[\]{}]|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null|[\s,]+/g
+  let key = ''
+  let hiddenDepth = 0
+  return t.replace(tokens, token => {
+    const open = token === '[' || token === '{'
+    const close = token === ']' || token === '}'
+    if (hiddenDepth) {
+      if (open) hiddenDepth++
+      if (close) hiddenDepth--
+      return ''
+    }
+    if (token.endsWith(':')) {
+      key = JSON.parse(token.slice(0, -1))
+      return token
+    }
+    if (/^[\s,]/.test(token)) return token
+    const field = key
+    key = ''
+    const path = field ? basePath + '.' + field : basePath
+    const literal = token.startsWith('"')
+    if (isSensitiveKeyName(field) && token !== 'null') {
+      if (literal) return JSON.stringify(maskLiteralString(JSON.parse(token), path, field, kind, masked))
+      if (open) hiddenDepth = 1
+      masked.push({ path, label: field, kind })
+      return JSON.stringify(SHARE_SECRET_PLACEHOLDER)
+    }
+    if (!literal) return token
+    const value = JSON.parse(token) as string
+    const safe = mask(sanitizeUrlString(value, path, masked) as string)
+    return safe === value ? token : JSON.stringify(safe)
+  })
 }
 
 /** 脱敏 URL：userinfo 与敏感 query 参数 */
@@ -228,25 +260,46 @@ function sanitizeUrlString(
   path: string,
   masked: MaskedField[],
   queryKey?: string,
+  depth = 0,
 ): unknown {
   if (typeof url !== 'string' || !url) return url
+  if (!/[?#]|\/\/|%(?:25|3f|2f|23)/i.test(url)) return url
+  if (depth >= 6) {
+    masked.push({ path, label: '嵌套地址超过检查深度', kind: 'url' })
+    return SHARE_SECRET_PLACEHOLDER
+  }
+  if (!/[?#]|\/\//.test(url)) {
+    // Decode only the nested value. Preserve the original bytes for ordinary values.
+    try {
+      const decoded = decodeURIComponent(url)
+      const clean = sanitizeUrlString(decoded, path, masked, queryKey, depth + 1) as string
+      return clean === decoded ? url : encodeURIComponent(clean)
+    } catch {
+      masked.push({ path, label: '嵌套地址编码无效', kind: 'url' })
+      return SHARE_SECRET_PLACEHOLDER
+    }
+  }
   let out = url
   out = out.replace(
-    /([a-z][a-z0-9+.-]*:\/\/)([^/@\s]+)@/gi,
+    /((?:[a-z][a-z0-9+.-]*:)?\/\/)([^/?#\s]+)@/gi,
     (whole, scheme: string, userinfo: string) => {
       if (isVariableExpressionValue(userinfo) || isShareSecretPlaceholder(userinfo)) return whole
       masked.push({ path, label: 'URL 内嵌凭据', kind: 'url' })
       return `${scheme}${SHARE_SECRET_PLACEHOLDER}@`
     },
   )
-  out = out.replace(/([?&])([^=&#?\s]+)=([^&#]*)/g, (whole, sep: string, rawKey: string, rawVal: string) => {
+  out = out.replace(/([?&#])([^=&#?\s<>]+)=([^&#<>]*)/g, (whole, sep: string, rawKey: string, rawVal: string) => {
     let key = rawKey
     try {
-      key = decodeURIComponent(rawKey)
+      key = decodeURIComponent(rawKey.replaceAll('+', ' '))
     } catch {
       /* 保留原始键名 */
     }
-    if ((!isSensitiveParamName(key) && key !== queryKey) || !rawVal) return whole
+    if (!rawVal) return whole
+    if (!isSensitiveParamName(key) && key !== queryKey) {
+      const clean = sanitizeUrlString(rawVal, path, masked, queryKey, depth + 1)
+      return sep + rawKey + '=' + clean
+    }
     if (isVariableExpressionValue(rawVal) || isShareSecretPlaceholder(rawVal)) return whole
     masked.push({ path, label: `URL 参数 ${key}`, kind: 'param' })
     return `${sep}${rawKey}=${SHARE_SECRET_PLACEHOLDER}`
@@ -259,31 +312,35 @@ export function displayUrl(url: string, queryKey?: string): string {
 }
 
 /** 清洗请求头行（ParamRow 元组） */
-function sanitizeHeaderRows(rows: unknown, basePath: string, masked: MaskedField[]): unknown {
+function sanitizeHeaderRows(rows: unknown, basePath: string, masked: MaskedField[], authName?: string): unknown {
   if (!Array.isArray(rows)) return cloneJson(rows)
   return rows.map((row, i) => {
     if (!Array.isArray(row)) return cloneJson(row)
     const copy = row.slice() as unknown[]
     const name = typeof copy[0] === 'string' ? copy[0] : ''
-    if (name && isSensitiveHeaderName(name) && typeof copy[1] === 'string') {
+    if (name && (isSensitiveHeaderName(name) || name.toLowerCase() === authName?.toLowerCase()) && typeof copy[1] === 'string') {
       copy[1] = maskLiteralString(copy[1], `${basePath}[${i}]`, name, 'header', masked)
+    } else {
+      copy[1] = sanitizeUrlString(copy[1], basePath, masked, authName)
     }
     return copy
   })
 }
 
 /** 清洗 params 行：Cookie 位置或敏感键名 */
-function sanitizeParamRows(rows: unknown, basePath: string, masked: MaskedField[]): unknown {
+function sanitizeParamRows(rows: unknown, basePath: string, masked: MaskedField[], authName?: string): unknown {
   if (!Array.isArray(rows)) return cloneJson(rows)
   return rows.map((row, i) => {
     if (!Array.isArray(row)) return cloneJson(row)
     const copy = row.slice() as unknown[]
     const name = typeof copy[0] === 'string' ? copy[0] : ''
     const at = typeof copy[2] === 'string' ? copy[2] : ''
-    const sensitive = at.toLowerCase() === 'cookie' || isSensitiveParamName(name)
+    const sensitive = at.toLowerCase() === 'cookie' || isSensitiveParamName(name) || name === authName
     if (sensitive && typeof copy[1] === 'string') {
       const kind = at.toLowerCase() === 'cookie' ? 'cookie' : 'param'
       copy[1] = maskLiteralString(copy[1], `${basePath}[${i}]`, name || at, kind, masked)
+    } else {
+      copy[1] = sanitizeUrlString(copy[1], basePath, masked, authName)
     }
     return copy
   })
@@ -293,26 +350,59 @@ function sanitizeParamRows(rows: unknown, basePath: string, masked: MaskedField[
 function sanitizeBodyFields(rows: unknown, basePath: string, masked: MaskedField[]): unknown {
   if (!Array.isArray(rows)) return cloneJson(rows)
   return rows.map((row, i) => {
+    // 代码生成器使用 ExecFormField，对外只需要字段类型与名称，不携带本机路径或文件内容。
+    if (isObjectRecord(row)) {
+      const name = String(row.name ?? '')
+      if (row.kind === 'file') return { kind: 'file', name, off: row.off }
+      return isSensitiveParamName(name)
+        ? { ...row, value: maskLiteralString(row.value, basePath, name, 'body', masked) }
+        : { ...row, value: sanitizeUrlString(row.value, basePath, masked) }
+    }
     if (!Array.isArray(row)) return cloneJson(row)
     const copy = row.slice() as unknown[]
     const name = typeof copy[0] === 'string' ? copy[0] : ''
     const kind = copy[2] === 'file' ? 'file' : 'text'
+    if (kind === 'file' && copy[1]) copy[1] = 'file:{{FILE}}'
     if (kind !== 'file' && name && isSensitiveParamName(name) && typeof copy[1] === 'string') {
       copy[1] = maskLiteralString(copy[1], `${basePath}[${i}]`, name, 'body', masked)
+    } else if (kind !== 'file') {
+      copy[1] = sanitizeUrlString(copy[1], basePath, masked)
     }
     return copy
   })
 }
 
+/** A secret alias also protects its inputs. Visit every referenced key once, even in cycles. */
+export function sensitiveVariableKeys(rows: unknown[]) {
+  const protectedKeys = new Set<string>()
+  const inputs = new Map<string, string[]>()
+  for (const row of rows) {
+    if (!isObjectRecord(row) || typeof row.key !== 'string') continue
+    if (row.secret === true || row.type === 'secret' || isSensitiveParamName(row.key))
+      protectedKeys.add(row.key)
+    if (typeof row.value !== 'string') continue
+    const refs = inputs.get(row.key) ?? []
+    for (const match of row.value.matchAll(/\{\{\s*(?:secret:)?([^{}]+?)\s*\}\}/g))
+      refs.push(match[1]!.trim())
+    inputs.set(row.key, refs)
+  }
+  for (const key of protectedKeys)
+    for (const ref of inputs.get(key) ?? []) protectedKeys.add(ref)
+  return protectedKeys
+}
+
 /** 清洗变量行（环境 / 全局 / 集合变量）：secret 标记或敏感键名 */
 export function sanitizeVariableRows(rows: unknown, basePath = 'vars', masked: MaskedField[] = []): unknown {
   if (!Array.isArray(rows)) return cloneJson(rows)
+  const sensitive = sensitiveVariableKeys(rows)
   return rows.map((row, i) => {
     if (!isObjectRecord(row)) return cloneJson(row)
     const copy = { ...row } as Record<string, unknown>
     const key = typeof copy.key === 'string' ? copy.key : ''
-    const secret = copy.secret === true || copy.type === 'secret' || isSensitiveParamName(key)
-    if (secret && typeof copy.value === 'string') {
+    const secret = sensitive.has(key)
+    if (!secret && typeof copy.value === 'string') {
+      copy.value = sanitizeUrlString(copy.value, basePath, masked)
+    } else if (secret && typeof copy.value === 'string') {
       copy.value = maskLiteralString(copy.value, `${basePath}[${i}].value`, key || '变量', 'variable', masked)
     }
     return copy
@@ -348,10 +438,12 @@ export function sanitizeApiForShare(api: unknown): { api: unknown; masked: Maske
   // 2) 结构化认证配置
   if (out.authConfig !== undefined) out.authConfig = sanitizeAuthConfig(out.authConfig, 'authConfig', masked)
   // 3) 请求头 / 参数 / Cookie
-  if (out.headers !== undefined) out.headers = sanitizeHeaderRows(out.headers, 'headers', masked)
-  if (out.params !== undefined) out.params = sanitizeParamRows(out.params, 'params', masked)
+  const authName = isObjectRecord(out.authConfig) && typeof out.authConfig.apiKeyName === 'string'
+    ? out.authConfig.apiKeyName : undefined
+  if (out.headers !== undefined) out.headers = sanitizeHeaderRows(out.headers, 'headers', masked, authName)
+  if (out.params !== undefined) out.params = sanitizeParamRows(out.params, 'params', masked, authName)
   // 4) URL（userinfo / 敏感 query）
-  if (typeof out.url === 'string') out.url = sanitizeUrlString(out.url, 'url', masked) as string
+  if (typeof out.url === 'string') out.url = sanitizeUrlString(out.url, 'url', masked, authName) as string
   // 5) 请求体
   const bodyType = typeof out.bodyType === 'string' ? out.bodyType : ''
   if (typeof out.body === 'string' && out.body) {
@@ -359,7 +451,8 @@ export function sanitizeApiForShare(api: unknown): { api: unknown; masked: Maske
       out.body = out.body.replace(/(^|&)([^=&]+)=([^&]*)/g, (whole, sep: string, rk: string, rv: string) => {
         let key = rk
         try { key = decodeURIComponent(rk.replaceAll('+', ' ')) } catch { /* keep */ }
-        if (!isSensitiveParamName(key) || !rv) return whole
+        if (!isSensitiveParamName(key)) return sep + rk + '=' + sanitizeUrlString(rv, 'body', masked)
+        if (!rv) return whole
         if (isVariableExpressionValue(rv) || isShareSecretPlaceholder(rv)) return whole
         masked.push({ path: 'body', label: key, kind: 'body' })
         return `${sep}${rk}=${SHARE_SECRET_PLACEHOLDER}`
@@ -369,6 +462,23 @@ export function sanitizeApiForShare(api: unknown): { api: unknown; masked: Maske
     }
   }
   if (out.bodyFields !== undefined) out.bodyFields = sanitizeBodyFields(out.bodyFields, 'bodyFields', masked)
+  if (Array.isArray(out.examples)) {
+    out.examples.forEach((ex, i) => {
+      if (!isObjectRecord(ex)) return
+      if (ex.headers) ex.headers = sanitizeHeaderRows(ex.headers, 'examples[' + i + '].headers', masked, authName)
+      if (typeof ex.body === 'string') ex.body = sanitizeJsonText(ex.body, 'examples[' + i + '].body', masked, 'example')
+    })
+  }
+  if (Array.isArray(out.assertRules)) {
+    for (const rule of out.assertRules) {
+      if (!isObjectRecord(rule) || typeof rule.expr !== 'string') continue
+      if ((rule.type === 'header' && (isSensitiveHeaderName(rule.expr) ||
+          rule.expr.toLowerCase() === authName?.toLowerCase())) ||
+          (rule.type === 'jsonPath' && isSensitiveKeyName(rule.expr))) {
+        rule.expected = maskLiteralString(rule.expected, 'assertRules.expected', '敏感字段断言值', 'body', masked)
+      }
+    }
+  }
   if (typeof out.graphqlVars === 'string' && out.graphqlVars) {
     out.graphqlVars = sanitizeJsonText(out.graphqlVars, 'graphqlVars', masked, 'body')
   }
@@ -687,11 +797,12 @@ export function sanitizeRequestForShare<
 >(req: T): T {
   const masked: MaskedField[] = []
   const out = { ...req } as T & Record<string, unknown>
+  for (const key of ['binaryBase64', 'binaryFileName', 'binaryFilePath', 'token']) delete out[key]
   if (Array.isArray(req.headers)) {
     out.headers = req.headers.map(([k, v]) => {
       if (isSensitiveHeaderName(k) && typeof v === 'string')
         return [k, maskLiteralString(v, 'headers', k, 'header', masked)] as [string, string]
-      return [k, v] as [string, string]
+      return [k, displayUrl(v)] as [string, string]
     })
   }
   if (typeof req.url === 'string') out.url = sanitizeUrlString(req.url, 'url', masked) as string
@@ -700,7 +811,8 @@ export function sanitizeRequestForShare<
       out.body = req.body.replace(/(^|&)([^=&]+)=([^&]*)/g, (whole, sep: string, rk: string, rv: string) => {
         let key = rk
         try { key = decodeURIComponent(rk) } catch { /* keep */ }
-        if (!isSensitiveParamName(key) || !rv) return whole
+        if (!isSensitiveParamName(key)) return sep + rk + '=' + sanitizeUrlString(rv, 'body', masked)
+        if (!rv) return whole
         if (isVariableExpressionValue(rv) || isShareSecretPlaceholder(rv)) return whole
         return `${sep}${rk}=${SHARE_SECRET_PLACEHOLDER}`
       })
@@ -724,7 +836,11 @@ function genericSanitize(value: unknown, masked: MaskedField[] = [], depth = 0):
   }
   const out: Record<string, unknown> = {}
   for (const [k, v] of Object.entries(value)) {
-    if (isSensitiveKeyName(k) && typeof v === 'string') {
+    if (/^(?:url|maskedUrl|finalUrl|location)$/i.test(k) && typeof v === 'string') {
+      out[k] = sanitizeUrlString(v, k, masked)
+    } else if (k === 'auth' && typeof v === 'string') {
+      out[k] = v // 认证方式名称
+    } else if (isSensitiveKeyName(k) && typeof v === 'string') {
       out[k] = maskLiteralString(v, k, k, 'auth', masked)
     } else if (
       isSensitiveKeyName(k) &&
@@ -753,14 +869,16 @@ function sanitizeActionBlocks(blocks: unknown): unknown {
   })
 }
 
-function sanitizeCollectionConfigSeg(raw: unknown, prefix: string): unknown {
+export function sanitizeCollectionConfigSeg(raw: unknown, prefix: string): unknown {
   if (!isObjectRecord(raw)) return cloneJson(raw)
   const out = genericSanitize(raw) as Record<string, unknown>
   const masked: MaskedField[] = []
   if (typeof out.token === 'string') out.token = maskLiteralString(out.token, `${prefix}.token`, '认证 Token', 'token', masked)
   if (out.authConfig !== undefined) out.authConfig = sanitizeAuthConfig(out.authConfig, `${prefix}.authConfig`, masked)
-  if (out.headers !== undefined) out.headers = sanitizeHeaderRows(out.headers, `${prefix}.headers`, masked)
-  if (out.query !== undefined) out.query = sanitizeParamRows(out.query, `${prefix}.query`, masked)
+  const authName = isObjectRecord(out.authConfig) && typeof out.authConfig.apiKeyName === 'string'
+    ? out.authConfig.apiKeyName : undefined
+  if (out.headers !== undefined) out.headers = sanitizeHeaderRows(out.headers, `${prefix}.headers`, masked, authName)
+  if (out.query !== undefined) out.query = sanitizeParamRows(out.query, `${prefix}.query`, masked, authName)
   if (out.variables !== undefined) out.variables = sanitizeVariableRows(out.variables, `${prefix}.variables`, masked)
   if (out.preActions !== undefined) out.preActions = sanitizeActionBlocks(out.preActions)
   if (out.postActions !== undefined) out.postActions = sanitizeActionBlocks(out.postActions)
@@ -779,6 +897,24 @@ function sanitizeWorkbenchSeg(raw: unknown, prefix: string): unknown {
   const out = genericSanitize(raw) as Record<string, unknown>
   if (Array.isArray(out.items)) out.items = sanitizeApisForShare(out.items).apis
   if (Array.isArray(out.apis)) out.apis = sanitizeApisForShare(out.apis).apis
+  if (Array.isArray(out.history)) {
+    // A legacy snapshot may predate redirect masking. Never resolve it by a mutable index.
+    const names = new Map<string, string>()
+    for (const item of Array.isArray(out.items) ? out.items : []) {
+      if (isObjectRecord(item) && typeof item.id === 'string' && isObjectRecord(item.authConfig)
+          && typeof item.authConfig.apiKeyName === 'string') names.set(item.id, item.authConfig.apiKeyName)
+    }
+    for (const row of out.history) {
+      if (!Array.isArray(row) || !isObjectRecord(row[4])) continue
+      const snap = row[4]
+      const key = names.get(String(snap.apiId))
+      for (const entry of [snap, ...(Array.isArray(snap.redirects) ? snap.redirects : [])]) {
+        if (!isObjectRecord(entry)) continue
+        for (const field of ['url', 'maskedUrl', 'finalUrl', 'location'])
+          if (typeof entry[field] === 'string') entry[field] = displayUrl(entry[field], key)
+      }
+    }
+  }
   if (out.collection !== undefined) out.collection = sanitizeCollectionConfigSeg(out.collection, `${prefix}.collection`)
   return out
 }

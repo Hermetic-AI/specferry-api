@@ -8,6 +8,7 @@ import io.specferry.apps.server.auth.AuthSchema;
 import io.specferry.apps.server.docs.DocBuildWorker;
 import io.specferry.apps.server.docs.DocReleaseLayout;
 import io.specferry.core.model.IrObjectMapper;
+import io.specferry.core.model.ObjectDigest;
 import io.specferry.core.model.ObjectId;
 import io.specferry.core.model.ObjectKind;
 import io.specferry.core.model.Sha256Digest;
@@ -768,6 +769,65 @@ class DocPublishFlowIt {
         mvc.perform(post(DocShareController.PROJECT_SHARES, "local").with(user(ADMIN_USERNAME))
                         .with(csrf()).contentType(MediaType.APPLICATION_JSON).content(objectMapper.writeValueAsBytes(request)))
                 .andExpect(status().isUnprocessableEntity());
+    }
+
+    @Test
+    @Order(8)
+    void onlineShareKeepsSourcePrivateAndHonorsRevocationArchiveAndExpiry() throws Exception {
+        ObjectId id = ObjectId.newId();
+        ObjectNode op = document(id, "临时接口");
+        op.remove(List.of("title", "body"));
+        op.put("kind", "operation");
+        op.putObject("manual").put("summary", "查订单");
+        op.putObject("contract").put("method", "POST").put("path", "/orders");
+        long rev = applyDirect(revisionStore.head(projectId, lineId).orElseThrow().rev(), upsert(op)).rev();
+        String digest = ObjectDigest.full(IrObjectMapper.fromFlat(op)).toHex();
+        String body = """
+                {"title":"只读订单","validDays":7,"source":{"lineId":"%s","rev":%d,"objectIds":["%s"],"objectDigests":["%s"]},
+                 "documents":[{"name":"查订单","method":"POST","path":"/orders","description":"","sections":[]}]}
+                """.formatted(lineId.value(), rev, id.value(), digest);
+        String project = projectId.value();
+        for (String wrong : List.of(body.replace(id.value(), doc1Id.value()), body.replace("/orders", "/bogus"),
+                body.replace("查订单", "其他操作"), body.replace(digest, "a".repeat(64)),
+                body.replace(lineId.value(), ObjectId.newId().value()))) {
+            mvc.perform(post(DocShareController.PROJECT_SHARES, project).with(user(ADMIN_USERNAME)).with(csrf())
+                    .contentType(MediaType.APPLICATION_JSON).content(wrong)).andExpect(status().isUnprocessableEntity());
+        }
+        var created = objectMapper.readTree(mvc.perform(post(DocShareController.PROJECT_SHARES, project)
+                .with(user(ADMIN_USERNAME)).with(csrf()).contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isCreated()).andReturn().getResponse().getContentAsByteArray());
+        String token = created.get("token").asText();
+        String shareId = created.get("id").asText();
+        mvc.perform(get(DocShareController.PROJECT_SHARES, project).with(user(ADMIN_USERNAME)).param("all", "true"))
+                .andExpect(status().isOk()).andExpect(jsonPath("$[0].source.rev").value(rev))
+                .andExpect(jsonPath("$[0].source.objectIds[0]").value(id.value()))
+                .andExpect(jsonPath("$[0].expiresAt").isString());
+        mvc.perform(get(DocShareController.PUBLIC_SHARE, token)).andExpect(status().isOk())
+                .andExpect(jsonPath("$.source").doesNotExist()).andExpect(jsonPath("$.validDays").doesNotExist());
+        mvc.perform(post(ProjectController.PATH_PROJECT_ARCHIVE, project).with(user(ADMIN_USERNAME)).with(csrf()))
+                .andExpect(status().isOk());
+        mvc.perform(get(DocShareController.PUBLIC_SHARE, token)).andExpect(status().isNotFound());
+        mvc.perform(get(DocController.PATH_CONTENT, siteId.value()).with(user(ADMIN_USERNAME)))
+                .andExpect(status().isConflict());
+        mvc.perform(post(ProjectController.PATH_PROJECT_RESTORE, project).with(user(ADMIN_USERNAME)).with(csrf()))
+                .andExpect(status().isOk());
+        mvc.perform(get(DocShareController.PUBLIC_SHARE, token)).andExpect(status().isOk());
+        mvc.perform(get(DocController.PATH_CONTENT, siteId.value()).with(user(ADMIN_USERNAME))).andExpect(status().isOk());
+        jdbc.update("DELETE FROM role_action WHERE role_id=? AND action IN ('contract.read','docs.publish')",
+                uuidBytes(ADMIN_ROLE_ID));
+        try {
+            mvc.perform(get(DocController.PATH_CONTENT, siteId.value()).with(user(ADMIN_USERNAME)))
+                    .andExpect(status().isForbidden());
+            mvc.perform(get(DocShareController.PROJECT_SHARES, project).with(user(ADMIN_USERNAME)))
+                    .andExpect(status().isForbidden());
+            mvc.perform(get(DocShareController.PUBLIC_SHARE, token)).andExpect(status().isNotFound());
+        } finally {
+            seedAuthData();
+        }
+        jdbc.update("UPDATE doc_share SET expires_at=UTC_TIMESTAMP(6) WHERE id=?", ObjectId.of(shareId).toBytes());
+        mvc.perform(get(DocShareController.PUBLIC_SHARE, token)).andExpect(status().isNotFound());
+        mvc.perform(delete(DocShareController.PROJECT_SHARES + "/" + shareId, project)
+                .param("all", "true").with(user(ADMIN_USERNAME)).with(csrf())).andExpect(status().isNoContent());
     }
 
     /** 读取站点当前发布的 doc.json 并解析。 */

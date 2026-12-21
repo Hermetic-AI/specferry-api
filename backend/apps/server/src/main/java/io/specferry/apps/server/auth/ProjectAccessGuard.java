@@ -35,6 +35,11 @@ public interface ProjectAccessGuard {
         checkContractWrite(projectId, actorId);
     }
 
+    /** 导出前同时检查项目与协作线的归档状态。 */
+    default void checkLineRead(ObjectId projectId, ObjectId lineId, ObjectId actorId) {
+        checkContractRead(projectId, actorId);
+    }
+
     /**
      * 校验主体可对项目执行指定动作（docs/04 §2.2）。供 Git 同步（{@link Action#PROJECT_SYNC}）
      * 等按权限码直接判定的入口使用；拒绝时审计并抛 403。

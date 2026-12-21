@@ -55,6 +55,12 @@ management:
           include: readinessState,db
 
 specferry:
+  assistant:
+    # 按项目 UUID 允许模型访问。缺任一项时只在服务端检索文档。
+    projects: ${SPECFERRY_ASSISTANT_PROJECTS:}
+    base-url: ${SPECFERRY_ASSISTANT_BASE_URL:}
+    model: ${SPECFERRY_ASSISTANT_MODEL:}
+    api-key: ${SPECFERRY_ASSISTANT_API_KEY:}
   data-dir: ${SPECFERRY_DATA_DIR:./data}
   public-url: ${SPECFERRY_PUBLIC_URL:}
   docs-url: ${SPECFERRY_DOCS_URL:}

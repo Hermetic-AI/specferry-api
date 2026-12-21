@@ -41,9 +41,12 @@ import * as Secrets from '@/secrets'
 import { loadLocal, nowStamp, persistWatch, readRaw, writeRaw, isPageLeaving } from '@/storage/persist'
 import { SseFrameParser, sseFrameEvent } from '@/exec/sse'
 import { getCachedFile, fileKey, base64ToBytes } from '@/storage/filecache'
+import { queryLayers, requestDynamics, type Dynamics } from '@/vars/requestScope'
+import { shallowReactive } from 'vue'
 import { resolveVars, dynamicValue, type VarEntry, type VarLayer } from '@/vars/resolve'
-import { displayUrl } from '@/vars/sanitize'
-import { maskText, collectSecretValues } from '@/vars/mask'
+import { isSensitiveParamName } from '@/vars/sanitize'
+import { requestPrivacy, shareCurl } from '@/vars/requestPrivacy'
+import { maskText } from '@/vars/mask'
 import { getByJsonPath } from '@/vars/jsonpath'
 import { runScript } from '@/scripts/interpreter'
 import {
@@ -1231,10 +1234,14 @@ function createApiStore(transient: boolean) {
   const pretty = ref(true)
   /** 正在执行的请求所属接口下标（A11：loading 按标签归属，不再全标签共享） */
   const loadingIdx = ref<number | null>(null)
-  const loading = computed(() => loadingIdx.value === current.value)
+  const pending = shallowReactive(new Map<string, { abort: AbortController; timer: number; kind: ExecKind }>())
+  const loading = computed(() => loadingIdx.value === current.value ||
+    pending.has(liveRow.value?.requestId ?? ''))
+  const sendBlocked = computed(() => loadingIdx.value !== null ||
+    (pending.size > 0 && (execKind.value !== 'http' || [...pending.values()].some(p => p.kind !== 'http'))))
   /** 同步域已接受扫描提案（project.applyScan 写回；sample 据此追加 deliveryDate） */
   const applied = ref(false)
-  const elapsed = ref(128)
+  const elapsed = computed(() => liveRow.value?.elapsed ?? 0)
   /** 流式已到达帧数（发送时从 0 推进到 6） */
   const frames = ref(6)
   /** 响应区展开（对应原型 #content.full，壳层可读取后给容器加类） */
@@ -1256,7 +1263,7 @@ function createApiStore(transient: boolean) {
     execMode.value = m
     // D03：切到模拟执行时断开已建立的长连接 / 取消进行中的真实请求，禁止继续写入真实网络
     if (m === 'sim' && prev !== 'sim') {
-      if (socket || loadingIdx.value !== null) {
+      if (socket || sending.value) {
         stopSendSilent()
         ui.toast('已断开现有长连接 / 取消进行中的请求：模拟执行不会建立或写入真实网络连接')
       }
@@ -1282,26 +1289,30 @@ function createApiStore(transient: boolean) {
   /** 真实执行响应快照（接口下标 → 响应；内存态不落盘） */
   const live = ref<Record<number, LiveResponse>>({})
   /** P1·05：规则修改后未重新执行的规则 ID 集（断言结果行标 stale「基于上次规则」；重新执行后清空） */
-  const ruleStaleIds = ref(new Set<string>())
+  const staleByResponse = new WeakMap<LiveResponse, Set<string>>()
+  function staleIds(row: LiveResponse) {
+    if (!staleByResponse.has(row)) staleByResponse.set(row, reactive(new Set<string>()))
+    return staleByResponse.get(row)!
+  }
   /**
    * W07：冻结的请求上下文与原始请求（仅内存，不落盘）。
    * - frozenRequests：requestId → 点击发送时冻结的上下文 + 请求快照（供迟到响应归档 / 按原上下文重试）
-   * - lastContextByIndex：接口下标 → 最近一次发送上下文（F14 完整下载复用原请求）
+   * - downloadIds：仅对成功保存实际请求快照的截断响应开放复核，不延长响应正文的生命周期。
    */
   const frozenRequests = new Map<
     string,
-    { context: RequestExecContext; request: ExecRequest; itemIndex: number }
+    { context: RequestExecContext; request: ExecRequest; itemIndex: number; dynamic: Dynamics }
   >()
-  const lastContextByIndex = new Map<number, RequestExecContext>()
-  let activeRequestId = ''
+  // 按请求保存最近响应。切换数据源时一并清理，历史持久化仍只包含元数据。
+  const responses = shallowReactive(new Map<string, LiveResponse>())
+  const downloadIds = new WeakMap<LiveResponse, string>()
+  let requestEpoch = 0
   function newRequestId(): string {
     return newExecRequestId()
   }
   /** F14：完整下载独立通道状态（不写入响应快照 / 历史） */
   const fullDownload = ref<FullDownloadState>({ status: 'idle', message: '' })
-  let downloadAbort: AbortController | undefined
   /** 真实执行句柄：统一取消信号 + WS 会话（连接建立后常驻收发） */
-  let sendAbort: AbortController | undefined
   let socket: WsSession | undefined
   /** WS 会话所属的响应快照与接口下标（会话帧继续写入对应行） */
   let wsRow: LiveResponse | undefined
@@ -1315,22 +1326,20 @@ function createApiStore(transient: boolean) {
   const agentCardText = ref('')
   const cardLoading = ref(false)
 
-  /** 进行中请求的实时耗时计时器（流式响应头部实时刷新 ms；结束由 applyResult 写入精确总耗时） */
-  let liveClock: number | undefined
-  let liveClockStart = 0
-  function stopLiveClock(): void {
-    if (liveClock !== undefined) {
-      window.clearInterval(liveClock)
-      liveClock = undefined
-    }
+  function finishPending(id: string, abort = false) {
+    const task = pending.get(id)
+    if (!task) return
+    window.clearInterval(task.timer)
+    pending.delete(id)
+    if (abort) task.abort.abort()
   }
-  function startLiveClock(): void {
-    stopLiveClock()
-    liveClockStart = performance.now()
-    elapsed.value = 0
-    liveClock = window.setInterval(() => {
-      elapsed.value = Math.round(performance.now() - liveClockStart)
-    }, 100)
+
+  function resetRequests() {
+    requestEpoch++
+    stopSendSilent()
+    frozenRequests.clear()
+    responses.clear()
+    live.value = {}
   }
 
   /* ---------------- 本地持久化（Bruno 式 local-first：改动即落盘） ---------------- */
@@ -1650,7 +1659,7 @@ function createApiStore(transient: boolean) {
     runnerSelected.value = new Set()
     undoState = null
     lastDeleted.value = null
-    live.value = {}
+    resetRequests()
     Object.keys(runVars).forEach((k) => delete runVars[k])
     ui.toast('已恢复初始接口集合')
   }
@@ -1734,20 +1743,37 @@ function createApiStore(transient: boolean) {
     ]
   }
 
+  // 预览与第一次发送共享取值。后续每次新发替换该接口的求值器，异步执行继续持有原作用域。
+  const previews = shallowReactive(new WeakMap<ApiItem, Dynamics>())
+  const usedPreviews = new WeakSet<Dynamics>()
+  const requestScopes = new WeakMap<Record<string, string>, Dynamics>()
+  function previewAt(idx: number) {
+    const api = items.value[idx]
+    if (!api) return dynamicValue
+    if (!previews.has(api)) previews.set(api, requestDynamics())
+    return previews.get(api)!
+  }
+  function scopeFor(vars: Record<string, string>, dynamic: Dynamics) {
+    // 代理仅提供独立的键。setRun 仍写回调用方提供的对象。
+    const scope = new Proxy(vars, {})
+    requestScopes.set(scope, dynamic)
+    return scope
+  }
   /** 变量解析（指定接口下标） */
   const resolveAt = (
     s: string,
     idx: number,
     extraRun?: Record<string, string>,
     envIdx?: number,
-  ): string => resolveVars(s, layersFor(idx, extraRun, envIdx)).text
+  ): string => resolveVars(s, layersFor(idx, extraRun, envIdx),
+    (extraRun && requestScopes.get(extraRun)) ?? previewAt(idx)).text
 
   /** 变量解析（当前接口；兼容旧调用） */
   const resolve = (s: string): string => resolveAt(s, current.value)
 
   /** 变量解析明细（调试面板展示来源链 / 未解析变量） */
   const resolveDetail = (s: string, idx = current.value, envIdx?: number) =>
-    resolveVars(s, layersFor(idx, undefined, envIdx))
+    resolveVars(s, layersFor(idx, undefined, envIdx), previewAt(idx))
 
   /** 认证来源：显式认证 > 最近目录配置（含显式“无需认证”） > 集合配置 */
   function authSourceAt(idx: number): {
@@ -1867,34 +1893,22 @@ function createApiStore(transient: boolean) {
     return { headers, query, cookies }
   }
 
-  /** 合并后的公共 Query 行（集合 → 目录远到近 → 请求，同名后者覆盖） */
   function effectiveQueryRowsAt(
     idx: number,
     extraRun?: Record<string, string>,
     envIdx?: number,
-  ): { name: string; value: string; source: string }[] {
-    const R = (s: string): string => resolveAt(s, idx, extraRun, envIdx)
-    const map = new Map<string, { name: string; value: string; source: string }>()
-    const put = (row: ParamRow, source: string): void => {
-      if (row[4] || !row[0]) return
-      const name = R(row[0])
-      map.set(name, { name, value: R(row[1]), source })
-    }
-    for (const r of collection.query ?? []) put(r, '集合')
-    for (const f of folderConfigChainAt(idx)) {
-      const label = '目录·' + f.path.split('/').slice(1).join('/')
-      for (const r of f.cfg.query ?? []) put(r, label)
-    }
+    address?: string,
+  ) {
+    const resolve = (s: string) => resolveAt(s, idx, extraRun, envIdx)
+    const layers = queryLayers()
+    layers.add(collection.query, '集合', resolve)
+    for (const f of folderConfigChainAt(idx))
+      layers.add(f.cfg.query, '目录·' + f.path.split('/').slice(1).join('/'), resolve)
     const x = items.value[idx]
-    for (const row of x?.params ?? []) {
-      if (row[2] === 'Query' || (!row[2] && row[0])) {
-        if (!row[4] && row[0]) {
-          const name = R(row[0])
-          map.set(name, { name, value: R(row[1]), source: '本接口' })
-        }
-      }
-    }
-    return [...map.values()]
+    const url = (address ?? resolve(x?.url ?? '')).split('#')[0]!
+    const inline = new URLSearchParams(url.includes('?') ? url.slice(url.indexOf('?') + 1) : '')
+    layers.add(x?.params.filter(r => !r[2] || r[2] === 'Query'), '本接口', resolve, inline)
+    return layers.rows()
   }
 
   /** 生效请求默认配置（请求显式非默认值 > 目录远到近 > 集合 > 系统默认） */
@@ -2075,7 +2089,7 @@ function createApiStore(transient: boolean) {
       if (fc) chain.push({ label: '目录·' + rest.slice(0, i).join('/'), cfg: fc })
     }
     const headerMap = new Map<string, { name: string; value: string; source: string }>()
-    const queryMap = new Map<string, { name: string; value: string; source: string }>()
+    const query = queryLayers()
     const vars: { key: string; value: string; source: string; secret: boolean }[] = []
     const defaults: RequestDefaults = {}
     const defaultSources: string[] = []
@@ -2088,8 +2102,7 @@ function createApiStore(transient: boolean) {
       const cfg = layer.cfg as Partial<CollectionConfig> & Partial<FolderConfig>
       for (const r of cfg.headers ?? [])
         if (!r[4] && r[0]) headerMap.set(r[0].toLowerCase(), { name: r[0], value: r[1], source: layer.label })
-      for (const r of cfg.query ?? [])
-        if (!r[4] && r[0]) queryMap.set(r[0], { name: r[0], value: r[1], source: layer.label })
+      query.add(cfg.query, layer.label)
       // 集合集合变量在顶层由下方单独读取，避免把集合 cfg 当作 FolderConfig 处理
       if (layer.label !== '集合') {
         for (const r of normalizeVariableRows(cfg.variables))
@@ -2130,7 +2143,7 @@ function createApiStore(transient: boolean) {
     if (authType === '继承集合') authType = '无需认证'
     return {
       headers: [...headerMap.values()],
-      query: [...queryMap.values()],
+      query: query.rows(),
       variables: vars,
       auth: { type: authType, source: authSource },
       defaults: {
@@ -2172,22 +2185,18 @@ function createApiStore(transient: boolean) {
       u = u.replace(new RegExp('\\{' + escapeRegex(k) + '\\}', 'g'), enc)
     }
     // Query：集合公共参数 → 目录公共参数（远→近）→ 请求级参数，同名请求级覆盖
-    const realQs = effectiveQueryRowsAt(idx, extraRun, envIdx).map(
+    const resolved = resolveAt(u, idx, extraRun, envIdx)
+    const realQs = effectiveQueryRowsAt(idx, extraRun, envIdx, resolved).map(
       (r) => encodeURIComponent(r.name) + '=' + encodeURIComponent(r.value),
     )
-    const cookies = (x.params ?? [])
-      .filter(([k, v, at, , off]) => !off && at === 'Cookie' && k && resolveAt(v, idx, extraRun, envIdx))
-      .map(([k, v]) => `${resolveAt(k, idx, extraRun, envIdx)}=${resolveAt(v, idx, extraRun, envIdx)}`)
-    void cookies // Cookie 由请求构造阶段合并为 Cookie 头
     const auth = authPartsAt(idx, extraRun, envIdx)
     for (const [k, v] of auth.query)
       realQs.push(encodeURIComponent(k) + '=' + encodeURIComponent(v))
-    const resolved = resolveAt(u, idx, extraRun, envIdx)
     // 已有查询串 / 片段时正确续接（A13）：/items?a=1 + 参数 b=2 → /items?a=1&b=2
     const hashIdx = resolved.indexOf('#')
     const main = hashIdx >= 0 ? resolved.slice(0, hashIdx) : resolved
     const frag = hashIdx >= 0 ? resolved.slice(hashIdx) : ''
-    const joiner = main.includes('?') ? '&' : '?'
+    const joiner = main.includes('?') ? (/[?&]$/.test(main) ? '' : '&') : '?'
     return main + (realQs.length ? joiner + realQs.join('&') : '') + frag
   }
 
@@ -2295,12 +2304,12 @@ function createApiStore(transient: boolean) {
   }
 
   /** 模拟响应体（原型 sample()；applied 分支由同步域写回）。仅模拟执行 / 未发送时的回退展示使用 */
-  const sample = (): unknown => {
-    const x = item()
+  const sample = (idx = current.value): unknown => {
+    const x = (items.value[idx] ?? item())
     const v: Record<string, string> = {}
     for (const r of x.params) if (!r[4]) v[r[0]] = r[1]
     const order: Record<string, unknown> = {
-      orderId: resolve(v.orderId || '{{orderId}}'),
+      orderId: resolveAt(v.orderId || '{{orderId}}', idx),
       status: 'PAID',
       amount: 299,
       currency: 'CNY',
@@ -2308,16 +2317,16 @@ function createApiStore(transient: boolean) {
       items: [{ sku: 'SF-KB-01', name: '无线机械键盘', quantity: 1, price: 299 }],
       payment: { method: 'alipay', paid: true },
     }
-    if (current.value === 0 && !(v.include || '').includes('items')) delete order.items
-    if (current.value === 0 && !(v.include || '').includes('payment')) delete order.payment
+    if (idx === 0 && !(v.include || '').includes('items')) delete order.items
+    if (idx === 0 && !(v.include || '').includes('payment')) delete order.payment
     if (applied.value) order.deliveryDate = '2026-12-17'
     let out: unknown
     if (x.g === 1) out = { userId: 'U-10086', nickname: '林舟', role: 'Developer' }
     else if (x.g === 2) out = order.items
     else if (x.m === 'DELETE') out = { deleted: true }
-    else if (current.value === 2) out = { total: 1, page: Number(v.page) || 1, list: [order] }
+    else if (idx === 2) out = { total: 1, page: Number(v.page) || 1, list: [order] }
     else out = order
-    if (current.value >= 14) out = { method: x.m, url: buildUrl() }
+    if (idx >= 14) out = { method: x.m, url: buildUrlAt(idx) }
     if (x.m === 'MCP')
       return [
         {
@@ -2359,13 +2368,13 @@ function createApiStore(transient: boolean) {
   }
 
   /** 流式事件全集（原型 events() 的事件名列表）。仅模拟执行 / 未发送时的回退展示使用 */
-  const allEvents = (): string[] => {
-    const m = item().m
+  const allEvents = (idx = current.value): string[] => {
+    const m = (items.value[idx] ?? item()).m
     if (m === 'A2A')
       return [
         '已读取 Agent Card',
         'Task 已提交',
-        'WORKING · ' + cfg().skill,
+        'WORKING · ' + cfgAt(idx).skill,
         'WORKING · 处理消息',
         'Artifact · 生成处理结果',
         'COMPLETED · 任务完成',
@@ -2373,7 +2382,7 @@ function createApiStore(transient: boolean) {
     if (m === 'WS')
       return [
         '101 Switching Protocols',
-        '已发送 · ' + (item().message || cfg().channel),
+        '已发送 · ' + ((items.value[idx] ?? item()).message || cfgAt(idx).channel),
         '已订阅订单状态',
         '订单已支付',
         '订单正在打包',
@@ -2382,7 +2391,7 @@ function createApiStore(transient: boolean) {
     return [
       'event: connected',
       'order.created',
-      cfg().event || 'order.paid',
+      cfgAt(idx).event || 'order.paid',
       'order.confirmed',
       'order.packing',
       'order.shipped',
@@ -2402,6 +2411,13 @@ function createApiStore(transient: boolean) {
   /** 记录响应快照，超上限时淘汰最早条目（当前条目除外） */
   function rememberLive(idx: number, row: LiveResponse): void {
     live.value[idx] = row
+    if (row.requestId) {
+      responses.set(row.requestId, row)
+      if (responses.size > MAX_LIVE_ROWS) {
+        const oldest = responses.keys().next().value
+        if (oldest) responses.delete(oldest)
+      }
+    }
     const keys = Object.keys(live.value)
     if (keys.length > MAX_LIVE_ROWS)
       for (const k of keys.slice(0, keys.length - MAX_LIVE_ROWS)) {
@@ -2436,17 +2452,23 @@ function createApiStore(transient: boolean) {
         : kb >= 1
           ? kb.toFixed(1) + ' KB'
           : l.sizeBytes + ' B'
-    return l.truncated ? text + ' · 已截断（预览上限 1 MiB）' : text
+    return l.truncated ? text + ' · 已截断' : text
   })
+
+  // 原始响应供断言与下载，展示和复制使用该次执行自己的凭据集合。
+  const maskedBodies = shallowReactive(new WeakMap<LiveResponse, string>())
+  const maskedHeaders = shallowReactive(new WeakMap<LiveResponse, [string,string][]>())
+  function displayBody(row: LiveResponse) { return maskedBodies.get(row) ?? row.bodyText }
+  const responseMasked = computed(() => !!liveRow.value && maskedBodies.has(liveRow.value))
 
   /** 响应体对象（JsonViewer 用）：真实响应尝试 JSON 解析，失败显示原文 */
   const responseBody = computed<unknown>(() => {
     const l = liveRow.value
     if (!l) return sample()
     try {
-      return JSON.parse(l.bodyText) as unknown
+      return JSON.parse(displayBody(l)) as unknown
     } catch {
-      return l.bodyText
+      return displayBody(l)
     }
   })
 
@@ -2457,7 +2479,7 @@ function createApiStore(transient: boolean) {
     if (!stream.value) {
       // HTTP 接口自动识别的 SSE 响应：优先展示实际收到的原始事件流
       if (l.sse) return l.bodyText || framesRawText(l.frames, '\n\n')
-      return l.bodyText
+      return displayBody(l)
     }
     // A2A 的响应是完整 JSON-RPC 报文：「原始」页签展示服务端原报文；其余流式协议展示事件流
     if (item().m === 'A2A' && l.bodyText) return l.bodyText
@@ -2506,7 +2528,7 @@ function createApiStore(transient: boolean) {
   /** 响应头行（真实响应优先；未发送无真实头，显示空表 A08） */
   const responseHeaders = computed<[string, string][]>(() => {
     const l = liveRow.value
-    return l ? l.headers : []
+    return l ? maskedHeaders.get(l) ?? l.headers : []
   })
 
   /** 响应 Content-Type（小写；无则空串） */
@@ -2544,7 +2566,7 @@ function createApiStore(transient: boolean) {
     if (l.assertions && l.assertions.length)
       // P1·05：规则修改后未重新执行的行标 stale（视图显示「基于上次规则」）
       return l.assertions.map((a) =>
-        a.ruleId && ruleStaleIds.value.has(a.ruleId) && a.stale !== true
+        a.ruleId && staleIds(l).has(a.ruleId) && a.stale !== true
           ? { ...a, stale: true }
           : a,
       )
@@ -2613,7 +2635,7 @@ function createApiStore(transient: boolean) {
     if (l) {
       // 流式协议的正文页签展示事件流；SSE 复制/下载输出完整 SSE 原文
       if (l.sse || stream.value) return responseRaw.value
-      return l.bodyText
+      return displayBody(l)
     }
     // 未发送（A08）：无真实数据可复制；示例数据仅在正文 / 原始页签提供
     if (stream.value) return ''
@@ -2676,10 +2698,15 @@ function createApiStore(transient: boolean) {
     })
   }
 
+  function blankRequest(group: number, method: HttpMethod, name: string, url: string): ApiItem {
+    return { ...createApi([group, method, name, url, []]), auth: '无需认证', token: '',
+      headers: [], body: '', pre: '', post: '', assert: '', graphqlQuery: '' }
+  }
+
   /** 快捷请求（Apifox 风格）：直接开一个会话级临时标签页，不写集合；保存后转正 */
   const addQuick = (): void => {
     if (!canAct('add')) return deny()
-    const x = createApi([0, 'GET', '快捷请求', '{{baseUrl}}/'])
+    const x = blankRequest(0, 'GET', '快捷请求', '{{baseUrl}}/')
     x.scratch = true
     x.draft = true
     items.value.push(x)
@@ -2778,7 +2805,10 @@ function createApiStore(transient: boolean) {
   /** 合并导入到已有条目：保留本地 ID；未提供的本地脚本 / 断言 / 示例 / 说明 / 模型绑定保留 */
   function mergeIntoLocal(local: ApiItem, incoming: ApiItem): void {
     const inc = normalizeApi(structuredClone(toRaw(incoming)))
-    if (inc.docSections) local.docSections = inc.docSections
+    if (inc.docSections) {
+      local.docSections = inc.docSections
+      local.operationId = inc.operationId
+    }
     if (inc.fieldDescriptions) local.fieldDescriptions = inc.fieldDescriptions
     local.g = inc.g
     local.m = inc.m
@@ -3012,7 +3042,8 @@ function createApiStore(transient: boolean) {
 
   /** 创建新接口（原型 commitForm(false)：相对路径补 {{baseUrl}}，{{var}} 转 Path 参数；导入模式额外合并解析出的 headers/body/params） */
   const commitCreate = (p: CreatePayload): void => {
-    const x = createApi([p.group, p.verb, p.name, p.endpoint])
+    const x = p.kind === 'HTTP' ? blankRequest(p.group, p.verb, p.name, p.endpoint)
+      : createApi([p.group, p.verb, p.name, p.endpoint])
     x.draft = true // F08：新建条目显式标记为草稿，发布状态不再按下标推断
     x.auth = p.auth
     x.config = p.kind === 'HTTP' ? null : p.config
@@ -3148,6 +3179,11 @@ function createApiStore(transient: boolean) {
     ui.toast('已删除接口「' + target.name + '」')
   }
 
+  function discardScratch(id: string) {
+    const idx = items.value.findIndex(entry => entry.id === id && entry.scratch)
+    if (!transient && idx >= 0 && session.can('design')) performDelete(idx)
+  }
+
   /** 删除指定接口（先确认，提示受影响场景与文档说明；支持撤销） */
   const deleteItem = (idx = current.value): void => {
     if (!session.can('design')) return deny()
@@ -3251,8 +3287,8 @@ function createApiStore(transient: boolean) {
       ? historyList.value.find((r) => r[4]?.apiId === x.id)?.[4]?.mode
       : undefined
     const simulated =
-      l.sim === true || l.execMode === 'sim' || lastSnapMode === 'sim'
-    const body = l.bodyText || l.events.join('\n')
+      l.sim === true || (l.execMode ?? lastSnapMode) === 'sim'
+    const body = displayBody(l) || l.events.join('\n')
     const examples = x.examples ?? []
     const name = opts?.name?.trim() || `示例 ${examples.length + 1} · ${l.status}`
     const ex: SavedExample = {
@@ -3260,7 +3296,7 @@ function createApiStore(transient: boolean) {
       name,
       status: l.status,
       statusText: l.statusText,
-      headers: JSON.parse(JSON.stringify(l.headers)) as [string, string][],
+      headers: JSON.parse(JSON.stringify(maskedHeaders.get(l) ?? l.headers)) as [string, string][],
       body,
       sizeBytes: l.sizeBytes || body.length,
       elapsed: l.elapsed,
@@ -3578,7 +3614,7 @@ function createApiStore(transient: boolean) {
     Object.assign(rule, patch)
     if (rule.autoNamed !== false) rule.note = ruleLabel(rule)
     if (rule.group === undefined) rule.group = inferRuleGroup(rule)
-    if (semanticChanged && rule.id) ruleStaleIds.value.add(rule.id)
+    if (semanticChanged && rule.id && liveRow.value) staleIds(liveRow.value).add(rule.id)
     edit()
   }
   const delAssertRule = (i: number): void => {
@@ -4181,7 +4217,7 @@ function createApiStore(transient: boolean) {
     Object.assign(rule, patch)
     if (rule.autoNamed !== false) rule.note = ruleLabel(rule)
     if (rule.group === undefined) rule.group = inferRuleGroup(rule)
-    if (semanticChanged && rule.id) ruleStaleIds.value.add(rule.id)
+    if (semanticChanged && rule.id && liveRow.value) staleIds(liveRow.value).add(rule.id)
   }
   const delCollectionRule = (i: number): void => {
     if (!canAct('design')) return deny()
@@ -4200,8 +4236,9 @@ function createApiStore(transient: boolean) {
   }
 
   /** 恢复集合快照（切换集合 / 打开工作区） */
-  function restoreSnapshot(snap: CollectionSnapshot, fromSession = false): void {
+  function restoreSnapshot(snap: CollectionSnapshot, fromSession = false, sameContext = false): void {
     if (!snap) return
+    const responses = new Map(items.value.map((item, i) => [item.id, live.value[i]]))
     const legacy = snap.items?.filter((x) => x.scratch) ?? []
     if (
       !fromSession &&
@@ -4228,8 +4265,16 @@ function createApiStore(transient: boolean) {
     stars.value = new Set((snap.stars ?? []).filter((i) => items.value[i]))
     if (Array.isArray(snap.history)) historyList.value = snap.history
     historyCleared.value = (snap as Workbench).historyCleared === true
-    live.value = {}
-    Object.keys(runVars).forEach((k) => delete runVars[k])
+    if (sameContext) {
+      live.value = {}
+      items.value.forEach((item, i) => {
+        const response = responses.get(item.id)
+        if (response) rememberLive(i, response)
+      })
+    } else {
+      resetRequests()
+      Object.keys(runVars).forEach((k) => delete runVars[k])
+    }
   }
 
   /** 批量编辑解析结果 */
@@ -4379,30 +4424,35 @@ function createApiStore(transient: boolean) {
    * 复制 cURL（A15）：与真实执行同一构造链（buildRequestAt），含解析后的请求头、
    * 认证注入与请求体；默认对密钥值脱敏。
    */
-  const copyCurl = (): void => {
+  function curlTemplate() {
     const kind = kindOf(item().m)
     // cURL 只能表达 HTTP 语义（SSE 以 GET/POST + 事件流头近似）
-    if (kind !== 'http' && kind !== 'sse')
-      return ui.toast(protocolName(proto.value) + ' 协议不支持生成 cURL，请使用协议专用调试')
+    if (kind !== 'http' && kind !== 'sse') {
+      ui.toast(protocolName(proto.value) + ' 协议不支持生成 cURL，请使用协议专用调试')
+      return
+    }
     const req = buildRequest(kind)
-    const secrets = secretValuesAt(current.value)
-    const quote = (s: string): string => `'${maskText(s, secrets).replaceAll("'", "'\\''")}'`
-    const parts: string[] = ['curl', '-X', req.method ?? 'GET', quote(maskRequestUrl(req.url, current.value))]
-    for (const [k, v] of req.headers)
-      if (k.toLowerCase() !== 'content-length') parts.push('-H', quote(`${k}: ${v}`))
-    if (kind === 'sse') parts.push('-H', `'Accept: text/event-stream'`)
-    if (req.body) parts.push('--data-raw', quote(String(req.body)))
-    void copyText(maskText(parts.join(' '), secrets), '已复制 cURL（密钥已脱敏）')
+    const { cfg } = effectiveAuthAt(current.value)
+    const { command, file } = shareCurl(req, secretValuesAt(current.value), cfg.apiKeyName, kind === 'sse')
+    if (req.bodyError && !file) {
+      ui.toast('请求体无效，请检查后再生成 cURL')
+      return
+    }
+    return { command, file }
+  }
+  const copyCurl = (): void => {
+    const template = curlTemplate()
+    if (!template) return
+    void copyText(template.command, template.file
+      ? '已复制 cURL 模板，文件内容未包含，请替换 {{FILE}} 并补填凭据'
+      : '已复制 cURL，凭据占位符需自行填写')
   }
   const copyResponse = (): void => void copyText(responseText())
 
-  /** 下载响应（原型 download）：二进制按原始字节与类型下载；截断时改走 F14 完整下载独立通道 */
+  /** 普通下载只读本地快照。截断时始终保存正文预览，不受当前页签影响。 */
   const downloadResponse = (): void => {
     const l = liveRow.value
-    if (l && l.truncated) {
-      void downloadFullResponseAction()
-      return
-    }
+    const base = l?.truncated ? 'response.partial' : 'response'
     if (l?.bodyBase64) {
       try {
         const bytes = base64ToBytes(l.bodyBase64)
@@ -4411,7 +4461,7 @@ function createApiStore(transient: boolean) {
           'application/octet-stream'
         const a = document.createElement('a')
         a.href = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: mime }))
-        a.download = 'response.' + extForMime(mime)
+        a.download = base + '.' + extForMime(mime)
         a.click()
         setTimeout(() => URL.revokeObjectURL(a.href), 1200)
       } catch {
@@ -4420,71 +4470,95 @@ function createApiStore(transient: boolean) {
       return
     }
     const a = document.createElement('a')
-    a.href = URL.createObjectURL(new Blob([responseText()], { type: 'text/plain;charset=utf-8' }))
-    a.download = 'response.txt'
+    const text = l && (l.truncated || (resTab.value === 0 && !l.sse && !stream.value)) ? l.bodyText : responseText()
+    a.href = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }))
+    a.download = base + '.txt'
     a.click()
     setTimeout(() => URL.revokeObjectURL(a.href), 1200)
   }
 
-  /** F14：完整下载（独立通道，不进入响应快照/历史）；不自动重发写请求，失败/取消显示状态 */
-  async function downloadFullResponseAction(): Promise<void> {
-    const idx = current.value
-    const l = liveRow.value
-    if (!l || l.fromExample) {
-      ui.toast('还没有真实响应可完整下载')
-      return
+  function reviewDownload() {
+    const row = liveRow.value
+    const frozen = row?.requestId && frozenRequests.get(row.requestId)
+    if (!session.can('run')) return { reason: '当前角色无执行权限。' }
+    if (
+      !row?.truncated || row.fromExample || row.notSent || !frozen ||
+      downloadIds.get(row) !== row.requestId ||
+      !frozen.context.apiId || frozen.context.apiId !== items.value[current.value]?.id ||
+      frozen.context.mode !== row.execMode || frozen.context.envId !== row.envId ||
+      !frozen.context.maskedUrl || frozen.request.bodyError
+    ) {
+      return { reason: '无法核对原请求。请检查接口与环境后手动发送。' }
     }
-    const ctx = lastContextByIndex.get(idx)
-    const fz = ctx ? frozenRequests.get(ctx.requestId) : undefined
-    const mode = fz?.context.mode ?? ctx?.mode ?? execMode.value
-    if (mode === 'sim') {
-      const msg = '模拟执行没有真实网络响应，无法完整下载；请切换真实执行端重新发送。'
-      fullDownload.value = { status: 'error', message: msg, rowIndex: idx }
-      ui.toast(msg)
-      return
+    const { mode, kind } = frozen.context
+    if (mode === 'sim' || mode !== execMode.value || (kind !== 'http' && kind !== 'sse'))
+      return { reason: '当前执行位置或协议不支持重新请求。请核对后手动发送。' }
+    const method = frozen.request.method
+    if (!['GET', 'HEAD'].includes(method))
+      return { reason: method + ' 可能重复写入，已禁止重新请求。请检查风险后手动发送。' }
+    return { frozen }
+  }
+  const downloadBlockReason = computed(() => reviewDownload().reason)
+
+  /** 用户切换环境后仍展示并使用原请求，不从表单重建。 */
+  function downloadFullResponseAction(): void {
+    if (fullDownload.value.status === 'running') return ui.toast('已有完整下载任务正在进行')
+    const { frozen, reason } = reviewDownload()
+    if (!frozen) {
+      fullDownload.value = { status: 'error', message: reason, requestId: liveRow.value?.requestId }
+      return ui.toast(reason)
     }
-    let req: ExecRequest
-    let kind: ExecKind
-    if (fz) {
-      req = JSON.parse(JSON.stringify(fz.request)) as ExecRequest
-      kind = fz.context.kind
-    } else {
-      kind = kindOf(item().m)
-      req = buildRequestAt(idx, kind, runVars, project.envIndex ?? 0)
-    }
-    if (req.bodyError) {
-      fullDownload.value = { status: 'error', message: req.bodyError, rowIndex: idx }
-      ui.toast('完整下载失败：' + req.bodyError)
-      return
-    }
-    const defaultName = suggestDownloadName(req.url, responseContentType.value || '')
+    const { context, request } = frozen
+    const currentEnv = project.envs[project.envIndex]?.name || '未选择环境'
+    let confirmed = false
+    fullDownload.value = { status: 'idle', message: '' }
+    ui.openModal({
+      title: '重新请求完整内容',
+      component: ConfirmDialog,
+      props: {
+        message: '这会携带原请求凭据再次访问服务，可能产生费用或其他副作用。新响应可能与原内容不同。',
+        details: [
+          request.method + ' ' + context.maskedUrl,
+          '原环境 · ' + (context.envName || '未选择环境') + '（当前 · ' + currentEnv + '）',
+          '原请求 · ' + new Date(context.startedAt).toLocaleString() + ' · ' + execModeLabel(context.mode),
+        ],
+        confirmText: '确认重新请求并保存',
+        danger: true,
+        onConfirm: () => {
+          if (confirmed || fullDownload.value.status === 'running') return
+          confirmed = true
+          if (reviewDownload().frozen !== frozen) return ui.toast('原请求已变更，请重新核对')
+          return fetchFullResponse(context, request)
+        },
+      },
+    })
+  }
+
+  async function fetchFullResponse(ctx: RequestExecContext, req: ExecRequest): Promise<void> {
+    const { kind, mode, requestId } = ctx
+    const defaultName = suggestDownloadName(ctx.maskedUrl, responseContentType.value || '')
     fullDownload.value = {
       status: 'running',
-      message: '正在通过独立通道下载完整响应（不会写入响应快照/历史，不自动重试）',
-      rowIndex: idx,
-      requestId: fz?.context.requestId ?? ctx?.requestId,
+      message: '正在重新请求完整内容，不自动重试',
+      requestId,
     }
-    downloadAbort?.abort()
-    const ac = new AbortController()
-    downloadAbort = ac
     let r: ExecDownloadResult
     try {
-      r = await downloadResponseFull(kind, mode, req, { defaultName, signal: ac.signal })
+      r = await downloadResponseFull(kind, mode, req, { defaultName })
     } catch (err) {
       r = { ok: false, error: err instanceof Error ? err.message : String(err) }
     }
-    if (downloadAbort === ac) downloadAbort = undefined
     if (r.cancelled) {
       fullDownload.value = {
         status: 'cancelled',
         message: r.error ?? '已取消完整下载',
-        rowIndex: idx,
+        requestId,
       }
     } else if (!r.ok) {
       fullDownload.value = {
         status: 'error',
         message: r.error ?? '完整下载失败',
-        rowIndex: idx,
+        requestId,
       }
       ui.toast('完整下载失败 · ' + (r.error ?? '未知错误'))
     } else {
@@ -4501,7 +4575,7 @@ function createApiStore(transient: boolean) {
         name: r.name,
         size: r.size,
         sha256: r.sha256,
-        rowIndex: idx,
+        requestId,
       }
       ui.toast('完整响应已下载')
     }
@@ -4561,9 +4635,22 @@ function createApiStore(transient: boolean) {
     extraRun?: Record<string, string>,
     envIdx?: number,
   ): string[] {
-    const out: string[] = []
-    for (const layer of layersFor(idx, extraRun, envIdx)) collectSecretValues(layer.vars, out)
-    return out
+    const { cfg, token } = effectiveAuthAt(idx, extraRun, envIdx)
+    // A Basic username can also be a public hostname. Mask it in authentication and diagnostics only.
+    const out = [token, cfg.password, cfg.apiKeyValue, cfg.jwtToken, cfg.jwtSecret, cfg.oauth2Token]
+    const add = (value: string) => {
+      if (value) out.push(resolveAt(value, idx, extraRun, envIdx))
+    }
+    for (const { vars } of layersFor(idx, extraRun, envIdx)) {
+      if (Array.isArray(vars)) {
+        for (const row of vars)
+          if (row.secret || isSensitiveParamName(row.key)) add(row.value)
+      } else {
+        for (const [key, value] of Object.entries(vars))
+          if (isSensitiveParamName(key)) add(value)
+      }
+    }
+    return [...new Set(out.filter((v): v is string => !!v))]
   }
 
   /** 脱敏后的最终请求地址（预览 / 复制 / 历史 / 报告默认使用） */
@@ -4575,8 +4662,7 @@ function createApiStore(transient: boolean) {
     if (!url) return ''
     const { cfg } = effectiveAuthAt(idx, extraRun, envIdx)
     const secrets = secretValuesAt(idx, extraRun, envIdx)
-    return maskText(displayUrl(url, cfg.apiKeyIn === 'query' ? cfg.apiKeyName : undefined),
-      [...secrets, ...secrets.map(s => encodeURIComponent(s))])
+    return requestPrivacy(undefined, secrets, cfg.apiKeyName).urlOf(url)
   }
 
   /** 由指定接口构造执行请求（解析变量 / 合并集合·目录头 / 注入认证 / 结构化请求体） */
@@ -5129,6 +5215,7 @@ function createApiStore(transient: boolean) {
   interface RequestOutcome {
     result: ExecResult
     request: ExecRequest
+    maskedUrl?: string
     assertions: AssertionDetail[]
     scriptError?: string
     logs: string[]
@@ -5136,6 +5223,33 @@ function createApiStore(transient: boolean) {
     preFailed?: boolean
     /** 前置失败或请求体校验失败，执行器未被调用 */
     notSent?: boolean
+  }
+
+  // Retain the original masking rules only as long as an in-memory replay is possible.
+  type Privacy = ReturnType<typeof requestPrivacy>
+  const replayPrivacy = new WeakMap<RequestExecContext, Privacy>()
+
+  function protectOutcome(outcome: RequestOutcome, privacy: Privacy): RequestOutcome {
+    const { result } = outcome
+    const { text, urlOf } = privacy
+    // Keep the live response body and headers intact for assertions, extraction and downloads.
+    return {
+      ...outcome,
+      maskedUrl: privacy.url,
+      result: {
+        ...result,
+        statusText: result.statusText && text(result.statusText),
+        error: result.error && { ...result.error, message: text(result.error.message) },
+        finalUrl: result.finalUrl && urlOf(result.finalUrl),
+        redirects: result.redirects?.map(hop => ({
+          method: hop.method, status: hop.status, removedHeaders: hop.removedHeaders,
+          url: urlOf(hop.url), location: hop.location && urlOf(hop.location),
+        })),
+      },
+      assertions: outcome.assertions.map(a => ({ ...a, name: text(a.name), detail: a.detail && text(a.detail) })),
+      logs: outcome.logs.map(text),
+      scriptError: outcome.scriptError && text(outcome.scriptError),
+    }
   }
 
   /**
@@ -5156,9 +5270,13 @@ function createApiStore(transient: boolean) {
       envIdx?: number
       /** A2A 子操作（显式 op='card' 时拉取 Agent Card）/ Dubbo op='list' 发 ls */
       op?: 'card' | 'send' | 'list'
+      dynamics?: Dynamics
+      prepared?: (request: ExecRequest, privacy: Privacy) => void
       /** 共享运行变量表（集合运行器跨步骤传递；缺省使用 store runVars） */
       sharedRun?: Record<string, string>
       flowInputs?: import('@/utils/flow').Input[]
+      /** 集合执行在脚本、映射和变量解析后核对实际目标，失败时不得进入执行器。 */
+      checkPlan?: (request: ExecRequest) => string | undefined
       onFrame?: (e: ExecEvent) => void
       signal?: AbortSignal
       skipScripts?: boolean
@@ -5169,7 +5287,9 @@ function createApiStore(transient: boolean) {
     const kind = opts.kind ?? kindOf(x.m)
     const mode = opts.mode ?? execMode.value
     const envIdx = opts.envIdx ?? project.envIndex ?? 0
-    const sharedRun = opts.sharedRun ?? runVars
+    const version = opts.prepared ? apiVersionOf(x) : undefined
+    const dynamic = opts.dynamics ?? requestDynamics()
+    const sharedRun = scopeFor(opts.sharedRun ?? runVars, dynamic)
     const assertions: AssertionDetail[] = []
     const logs: string[] = []
     let scriptError: string | undefined
@@ -5227,10 +5347,9 @@ function createApiStore(transient: boolean) {
           vars: flatVarsAt(idx, sharedRun, envIdx),
           setRun: (k, v) => {
             sharedRun[k] = String(v ?? '')
-            if (sharedRun === runVars) runVars[k] = String(v ?? '')
           },
           setEnv: (k, v) => project.setEnvVar(k, String(v ?? ''), envIdx),
-          dynamic: dynamicValue,
+          dynamic,
         })
         for (const a of pre.assertions)
           assertions.push({
@@ -5249,6 +5368,11 @@ function createApiStore(transient: boolean) {
         if (block.type === 'wait') {
           const ms = Math.max(0, Math.min(60_000, Number(block.ms) || 0))
           if (ms) await new Promise((resolve) => setTimeout(resolve, ms))
+          if (opts.signal?.aborted || items.value[idx] !== x || (version && apiVersionOf(x) !== version)) {
+            const result = notSentResult('已取消')
+            result.error = { phase: 'abort', message: '已取消' }
+            return { result, request: { method: x.m, url: '', headers: [] }, assertions, logs, notSent: true }
+          }
           logs.push(`[pre] 等待 ${ms}ms（${source}）`)
         } else if (block.type === 'setVar') {
           const key = resolveAt(block.key ?? '', idx, sharedRun, envIdx).trim()
@@ -5257,7 +5381,6 @@ function createApiStore(transient: boolean) {
           if (block.target === 'env') project.setEnvVar(key, val, envIdx)
           else {
             sharedRun[key] = val
-            if (sharedRun === runVars) runVars[key] = val
           }
           logs.push(`[pre] 设置变量 ${key}（${source}）`)
         } else if (block.type === 'script' && block.script?.trim()) {
@@ -5294,9 +5417,19 @@ function createApiStore(transient: boolean) {
       }
     }
     let result: ExecResult
+    // A confirmed batch step authorizes one transfer to the reviewed origin.
+    if (opts.checkPlan && (kind === 'http' || kind === 'sse')) req.followRedirects = false
+    const blocked = opts.checkPlan?.(req)
+    if (blocked) {
+      return { request: req, result: notSentResult(blocked), assertions, logs, notSent: true, preFailed: true }
+    }
+    const { apiKeyName } = effectiveAuthAt(idx, sharedRun, envIdx).cfg
+    secrets.push(...secretValuesAt(idx, sharedRun, envIdx))
+    opts.prepared?.(req, requestPrivacy(req, secrets, apiKeyName))
     const custom = mode === 'sim' && kind === 'http' ? readChecks(checksKey(x)).mock : undefined
     const runExecute = async (): Promise<ExecResult> => {
       if (custom) return mockResult(custom)
+      if (mode === 'sim') configureSimulator({ sample: () => sample(idx), events: () => allEvents(idx) }, req)
       try {
         return await execute(mode, kind, req, { onFrame: opts.onFrame, signal: opts.signal })
       } catch (err) {
@@ -5310,9 +5443,15 @@ function createApiStore(transient: boolean) {
         }
       }
     }
+    const interrupted = () => opts.signal?.aborted || items.value[idx] !== x
+    const finish = () => protectOutcome(
+      { result, request: req, assertions, scriptError, logs },
+      requestPrivacy(req, secrets, apiKeyName, result),
+    )
     result = await runExecute()
+    if (interrupted()) return finish()
     // Digest Auth：首次 401 收到质询后计算 Authorization 并重试一次
-    if (result.status === 401 && (kind === 'http' || kind === 'sse')) {
+    if (!opts.checkPlan && result.status === 401 && (kind === 'http' || kind === 'sse')) {
       const effAuth = effectiveAuthAt(idx, sharedRun, envIdx)
       const www = result.headers.find(([k]) => k.toLowerCase() === 'www-authenticate')?.[1] ?? ''
       if (effAuth.type === 'Digest Auth' && /^digest\s/i.test(www)) {
@@ -5348,6 +5487,7 @@ function createApiStore(transient: boolean) {
         }
       }
     }
+    if (interrupted() || (opts.prepared && kind === 'http' && !result.status)) return finish()
     if (!opts.skipScripts && !opts.skipPost && kind !== 'ws') {
       const bodyText =
         result.body ??
@@ -5386,10 +5526,9 @@ function createApiStore(transient: boolean) {
           size: () => result.bodySize ?? bodyText.length,
           setRun: (k, v) => {
             sharedRun[k] = String(v ?? '')
-            if (sharedRun === runVars) runVars[k] = String(v ?? '')
           },
           setEnv: (k, v) => project.setEnvVar(k, String(v ?? ''), envIdx),
-          dynamic: dynamicValue,
+          dynamic,
         })
         for (const a of post.assertions)
           assertions.push({
@@ -5408,7 +5547,6 @@ function createApiStore(transient: boolean) {
         if (target === 'env') project.setEnvVar(key, value, envIdx)
         else {
           sharedRun[key] = value
-          if (sharedRun === runVars) runVars[key] = value
         }
       }
       // 后置操作块（集合 → 目录远到近）：断言 / 提取变量 / 脚本 / 等待，按顺序执行
@@ -5417,6 +5555,7 @@ function createApiStore(transient: boolean) {
         if (block.type === 'wait') {
           const ms = Math.max(0, Math.min(60_000, Number(block.ms) || 0))
           if (ms) await new Promise((resolve) => setTimeout(resolve, ms))
+          if (interrupted()) return finish()
           logs.push(`[post] 等待 ${ms}ms（${source}）`)
         } else if (block.type === 'assert') {
           if (block.rule) {
@@ -5481,7 +5620,7 @@ function createApiStore(transient: boolean) {
       const rules = [...(collection.assertRules ?? []), ...(x.assertRules ?? [])]
       assertions.push(...evaluateRules(rules, result, { idx, envIdx, extraRun: sharedRun }))
     }
-    return { result, request: req, assertions, scriptError, logs }
+    return finish()
   }
 
   /** 导出可执行函数供运行器 / 集合调试面板复用 */
@@ -5519,11 +5658,16 @@ function createApiStore(transient: boolean) {
       }
     }
     try {
+      if (frozen.context.mode === 'sim') {
+        const idx = current.value
+        configureSimulator({ sample: () => sample(idx), events: () => allEvents(idx) }, req)
+      }
       const result = await execute(frozen.context.mode, frozen.context.kind, req, {
         onFrame: opts.onFrame,
         signal: opts.signal,
       })
-      return { result, request: req, assertions: [], logs: [] }
+      const privacy = replayPrivacy.get(frozen.context) ?? requestPrivacy(req)
+      return protectOutcome({ result, request: req, assertions: [], logs: [] }, privacy)
     } catch (err) {
       return {
         result: {
@@ -5696,7 +5840,6 @@ function createApiStore(transient: boolean) {
     }
     if (!row.at) row.at = nowStamp()
     // 迟到响应只更新自己的快照行，不覆盖当前接口的计时显示
-    if (live.value[current.value] === row) elapsed.value = r.timing.total
     // 兼容：HTTP 响应未声明 text/event-stream 但正文是 SSE 报文时补做结构化解析
     const streaming = ctx ? isStreamKind(ctx.kind) : stream.value
     if (!streaming && !row.sse && r.ok && typeof r.body === 'string' && looksLikeSseBody(r.body)) {
@@ -5706,10 +5849,7 @@ function createApiStore(transient: boolean) {
 
   /** 静默清理（离开接口域）：取消执行、关闭 WS 会话并复位 loading，不弹提示 */
   function stopSendSilent(): void {
-    stopLiveClock()
-    sendAbort?.abort()
-    sendAbort = undefined
-    activeRequestId = ''
+    for (const id of pending.keys()) finishPending(id, true)
     if (socket) {
       socket.close()
       socket = undefined
@@ -5733,7 +5873,9 @@ function createApiStore(transient: boolean) {
 
   /** 停止发送（loading 中再点发送 / 手动停止）：取消 HTTP/SSE/MCP/A2A、关闭 WS */
   const stopSend = (): void => {
-    stopSendSilent()
+    const id = liveRow.value?.requestId
+    if (id && pending.has(id)) finishPending(id, true)
+    else stopSendSilent()
     ui.toast('已停止请求')
   }
 
@@ -5746,7 +5888,7 @@ function createApiStore(transient: boolean) {
     row.notSent = outcome.notSent === true
     row.fromExample = false
     // P1·05：重新执行完成 → 清空 stale 标记（结果已基于最新规则生成）
-    ruleStaleIds.value.clear()
+    staleByResponse.delete(row)
   }
 
   /** 生成历史快照（地址脱敏；不保存请求正文与密钥原值；W07 全部取自冻结上下文） */
@@ -5860,7 +6002,8 @@ function createApiStore(transient: boolean) {
     envIdx?: number
     kind?: ExecKind
     /** W07 按原上下文重试：复用当时冻结的请求与模式 / 环境 */
-    frozen?: { context: RequestExecContext; request: ExecRequest }
+    dynamics?: Dynamics
+    frozen?: { context: RequestExecContext; request: ExecRequest; dynamic: Dynamics }
   }
 
   /** 统一发送入口（当前设置发送 / 按原上下文重试共用）：先冻结上下文，再异步执行并归档 */
@@ -5886,7 +6029,11 @@ function createApiStore(transient: boolean) {
     }
     // W07：冻结不可变执行上下文（原接口 / 原环境 / 原模式 / 原执行器）
     const startedNow = new Date().toISOString()
-    const ctx: RequestExecContext = ov.frozen
+    const preview = previewAt(idx)
+    const dynamic = ov.frozen?.dynamic ?? ov.dynamics ?? (usedPreviews.has(preview) ? requestDynamics() : preview)
+    previews.set(x, dynamic)
+    usedPreviews.add(dynamic)
+    let ctx: RequestExecContext = ov.frozen
       ? createExecContext({
           ...ov.frozen.context,
           requestId: newRequestId(),
@@ -5895,30 +6042,21 @@ function createApiStore(transient: boolean) {
           startedAt: startedNow,
         })
       : captureContext(idx, kind, mode, envIdx)
-    // 冻结原始请求快照：原接口之后被编辑 / 环境切换也不影响「按原条件重试」
-    let frozenReq: ExecRequest
-    try {
-      frozenReq = ov.frozen
-        ? (JSON.parse(JSON.stringify(ov.frozen.request)) as ExecRequest)
-        : (JSON.parse(
-            JSON.stringify(
-              buildRequestAt(idx, kind, runVars, envIdx, kind === 'a2a' ? { op: 'send' } : undefined),
-            ),
-          ) as ExecRequest)
-    } catch {
-      frozenReq = { method: x.m, url: buildUrlAt(idx, undefined, envIdx), headers: [] } as ExecRequest
+    // 只冻结实际执行的请求。前置脚本结束前不保留可重试的占位请求。
+    function prepared(request: ExecRequest, privacy: Privacy) {
+      ctx = createExecContext({ ...ctx, maskedUrl: privacy.url })
+      replayPrivacy.set(ctx, privacy)
+      frozenRequests.set(ctx.requestId, {
+        context: ctx, request: JSON.parse(JSON.stringify(request)) as ExecRequest, itemIndex: idx, dynamic,
+      })
+      while (frozenRequests.size > MAX_HISTORY) {
+        const oldest = frozenRequests.keys().next().value
+        if (typeof oldest === 'string') frozenRequests.delete(oldest)
+        else break
+      }
     }
-    frozenRequests.set(ctx.requestId, { context: ctx, request: frozenReq, itemIndex: idx })
-    // 只保留最近 MAX_HISTORY 条冻结请求，避免请求体（含文件 base64）无界占用内存
-    while (frozenRequests.size > MAX_HISTORY) {
-      const oldest = frozenRequests.keys().next().value
-      if (typeof oldest === 'string') frozenRequests.delete(oldest)
-      else break
-    }
-    lastContextByIndex.set(idx, ctx)
-    activeRequestId = ctx.requestId
-    loadingIdx.value = idx
-    startLiveClock()
+    if (ov.frozen) prepared(ov.frozen.request, replayPrivacy.get(ov.frozen.context) ?? requestPrivacy(ov.frozen.request))
+    const epoch = requestEpoch
     frames.value = 0
     resTab.value = 0
     // reactive 包装：执行器回调 / applyResult 持有 row 引用做增量写，必须走代理才能触发视图更新
@@ -5933,7 +6071,9 @@ function createApiStore(transient: boolean) {
     row.sse = kind === 'sse'
     rememberLive(idx, row)
     const abort = new AbortController()
-    sendAbort = abort
+    const start = performance.now()
+    const timer = window.setInterval(() => { row.elapsed = Math.round(performance.now() - start) }, 100)
+    pending.set(ctx.requestId, { abort, timer, kind })
     const hooks = { onFrame: (e: ExecEvent) => frameSink(row, e) }
     const isSession = kind === 'ws' || kind === 'sio' || kind === 'tcp'
     const work = ov.frozen
@@ -5941,29 +6081,45 @@ function createApiStore(transient: boolean) {
       : executeItemAt(idx, {
           kind,
           mode: ctx.mode,
+          dynamics: dynamic,
+          prepared,
           envIdx: ctx.envIdx,
           signal: abort.signal,
           skipPost: isSession,
           onFrame: hooks.onFrame,
         })
-    void work.then((outcome) => {
+    void work.catch((): RequestOutcome => ({
+      result: { ok: false, headers: [], events: [], bodySize: 0,
+        timing: { total: Math.round(performance.now() - start), dns: null, tcp: null, tls: null, wait: null, download: null },
+        error: { phase: 'protocol', message: '执行中断，请核对请求和脚本后重试' } },
+      request: { method: ctx.apiMethod ?? '', url: '', headers: [] }, assertions: [], logs: [],
+    })).then((outcome) => {
       const r = outcome.result
-      // 仅当仍是活跃请求时清理运行态；迟到响应不打断新请求的 loading / 计时器
-      const isLatest = activeRequestId === ctx.requestId
-      if (isLatest) {
-        sendAbort = undefined
-        stopLiveClock()
-        if (loadingIdx.value === idx) loadingIdx.value = null
-        activeRequestId = ''
+      const isLatest = pending.has(ctx.requestId)
+      finishPending(ctx.requestId)
+      if (epoch !== requestEpoch) {
+        r.session?.close()
+        return
       }
       // 更新冻结请求为实际发送版本（含前置脚本 / Digest 补发后的头）
       const fz = frozenRequests.get(ctx.requestId)
       if (fz && outcome.request) {
         try {
           fz.request = JSON.parse(JSON.stringify(outcome.request)) as ExecRequest
+          if (r.bodyTruncated) downloadIds.set(row, ctx.requestId)
         } catch {
-          /* 保留点击时快照 */
+          /* 无法核对最终请求时，不将响应绑定到下载通道。 */
         }
+      }
+      const privacy = replayPrivacy.get(ctx)
+      if (privacy && kind === 'http') {
+        const responsePrivacy = requestPrivacy(undefined, [], undefined, r)
+        const mask = (s: string) => responsePrivacy.mask(privacy.mask(s))
+        if (r.body) {
+          const body = mask(r.body)
+          if (body !== r.body) maskedBodies.set(row, body)
+        }
+        maskedHeaders.set(row, r.headers.map(([k, v]) => [k, mask(v)]))
       }
       applyOutcome(row, outcome, ctx)
       // 历史记录失败也写、耗时照写；迟到响应按 requestId 归档到原条目（即使期间切换模式/标签/环境）
@@ -6001,7 +6157,7 @@ function createApiStore(transient: boolean) {
   const send = (): void => {
     if (!session.can('run')) return deny()
     if (loading.value) return stopSend()
-    if (loadingIdx.value !== null) return ui.toast('其他请求正在运行，请先停止或等待完成')
+    if (sendBlocked.value) return ui.toast('其他请求正在运行，请先停止或等待完成')
     // A10：仅当已有连接属于当前会话型接口（WS / Socket.IO / TCP）时，发送 = 发消息；其余标签照常执行
     if (socket && wsIdx === current.value && ['WS', 'SIO', 'TCP'].includes(protoOf(item().m)))
       return wsSendMore()
@@ -6020,10 +6176,10 @@ function createApiStore(transient: boolean) {
     startSend()
   }
 
-  const sending = computed(() => loadingIdx.value !== null)
+  const sending = computed(() => loadingIdx.value !== null || pending.size > 0)
 
   // 历史下标只用于展示顺序。重发必须重新核对稳定 ID、环境、执行位置和内存快照。
-  function historyTarget(row: HistoryRow) {
+  function historyTarget(row: HistoryRow, scope = runVars) {
     const snap = row[4]
     if (!snap?.apiId) return
     const idx = items.value.findIndex(x => x.id === snap.apiId)
@@ -6031,21 +6187,35 @@ function createApiStore(transient: boolean) {
     if (!x) return
     const env = project.envs[project.envIndex]
     const mode = execMode.value
-    const rawUrl = buildUrlAt(idx, runVars, project.envIndex)
+    const rawUrl = buildUrlAt(idx, scope, project.envIndex)
     const url = maskRequestUrl(rawUrl, idx, runVars, project.envIndex)
     const version = apiVersionOf(x)
     const frozen = snap.requestId ? frozenRequests.get(snap.requestId) : undefined
     const ctx = frozen?.context
+    const priorScope = frozen && scopeFor(runVars, frozen.dynamic)
+    const priorUrl = priorScope && buildUrlAt(idx, priorScope, project.envIndex)
     const original = !!(idx === current.value && ctx && ctx.apiId === x.id &&
       snap.method === x.m && snap.name === x.name && snap.apiVersion === version &&
       snap.envId && snap.envId === env?.id && snap.envName === env.name &&
       snap.execMode === mode && snap.executor === resolveExecutor(mode, kindOf(x.m)) &&
-      snap.maskedUrl && snap.maskedUrl === url && ctx.maskedUrl === url &&
-      frozen.request.url === rawUrl &&
+      snap.maskedUrl && snap.maskedUrl === ctx.maskedUrl &&
+      frozen.request.url === priorUrl &&
       ctx.apiVersion === version && ctx.envId === env.id && ctx.mode === mode &&
       ctx.executor === snap.executor && ctx.kind === kindOf(x.m) && !snap.preFailed)
     return { idx, original, id: x.id, name: x.name, method: x.m, url, mode, version,
       envId: env?.id, envName: env?.name || '未选择环境', position: execModeLabel(mode) }
+  }
+
+  function hasStoredResponse(id?: string) {
+    return !!id && responses.has(id) && historyList.value.some(r =>
+      r[4]?.requestId === id && r[4]?.apiId === item().id)
+  }
+
+  function viewStoredResponse(id: string) {
+    const response = responses.get(id)
+    if (!response || !hasStoredResponse(id) || loading.value || wsOpen.value) return
+    rememberLive(current.value, response)
+    resTab.value = 0
   }
 
   const retryWithOriginal = (id: string): void => {
@@ -6064,9 +6234,11 @@ function createApiStore(transient: boolean) {
     if (sending.value) return
     const row = historyList.value[rowIndex]
     const snap = row?.[4]
-    const target = row && historyTarget(row)
+    const dynamics = requestDynamics()
+    const scope = scopeFor(runVars, dynamics)
+    const target = row && historyTarget(row, scope)
     if (!target || !snap) return ui.toast('无法确认原目标，仅支持查看记录')
-    const previewUrl = buildUrlAt(target.idx, runVars, project.envIndex)
+    const previewUrl = buildUrlAt(target.idx, scope, project.envIndex)
     const oldMode = snap.execMode ?? snap.mode
     const support = execModeSupport(kindOf(target.method), target.mode)
     const blocked = !support.supported ? support.reason || '当前执行位置不可用'
@@ -6083,12 +6255,13 @@ function createApiStore(transient: boolean) {
           if (confirmed || blocked || sending.value || !session.can('run')) return
           confirmed = true
           ui.closeModal()
-          if (!historyList.value.includes(row) || !sameJson(target, historyTarget(row)) ||
-              previewUrl !== buildUrlAt(target.idx, runVars, project.envIndex)) {
+          if (!historyList.value.includes(row) || !sameJson(target, historyTarget(row, scope)) ||
+              previewUrl !== buildUrlAt(target.idx, scope, project.envIndex)) {
             ui.toast('记录或发送条件已变更，请重新预览')
             return
           }
           if (current.value !== target.idx) openItem(target.idx)
+          previews.set(items.value[target.idx]!, dynamics)
           send()
         },
       },
@@ -6281,6 +6454,8 @@ function createApiStore(transient: boolean) {
   const removeHistoryRow = (index: number): void => {
     if (index < 0 || index >= historyList.value.length) return
     const next = [...historyList.value]
+    const id = next[index]?.[4]?.requestId
+    if (id) responses.delete(id)
     next.splice(index, 1)
     historyList.value = next
     ui.toast('已删除该条历史记录')
@@ -6288,6 +6463,7 @@ function createApiStore(transient: boolean) {
 
   /** 清空本机请求历史（F03：真清空持久化记录；重进 / 刷新后仍为空，不再补样例） */
   const clearHistory = (): void => {
+    responses.clear()
     historyList.value = []
     historyCleared.value = true
     ui.toast('已清空请求历史（本机记录）')
@@ -6476,6 +6652,7 @@ function createApiStore(transient: boolean) {
     statusBadge,
     sizeLabel,
     responseBody,
+    responseMasked,
     responseRaw,
     eventTimes,
     cfg,
@@ -6533,6 +6710,7 @@ function createApiStore(transient: boolean) {
     promptRename,
     duplicate,
     deleteItem,
+    discardScratch,
     undoDelete,
     lastDeleted,
     save,
@@ -6632,19 +6810,24 @@ function createApiStore(transient: boolean) {
     discover,
     fetchCard,
     copyUrl,
+    curlTemplate,
     copyCurl,
     copyResponse,
     downloadResponse,
     /** F14：完整下载独立通道状态与动作 */
     fullDownload,
+    downloadBlockReason,
     downloadFullResponse: downloadFullResponseAction,
     send,
     /** W07：按原上下文重试 / 用当前设置发送历史条目 */
     sending,
+    sendBlocked,
     persistenceIssue,
     unresolved,
     reopenConflict,
     historyTarget,
+    hasStoredResponse,
+    viewStoredResponse,
     retryWithOriginal,
     sendWithCurrentSettings,
     stopSend,

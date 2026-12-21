@@ -266,7 +266,7 @@ export function suggestDownloadName(url: string, contentType = ''): string {
  * F14 完整下载独立通道（不进入响应快照 / 历史）：
  * - 桌面 agent：主进程流式写用户选择文件（net.download），完整 body 不回传渲染层；
  * - Web / 浏览器：showSaveFilePicker 可写流流式写；不支持时独立 fetch → Blob 触发下载；
- * - 模拟模式或无真实响应的协议直接拒绝；失败/中断不自动重发写请求。
+ * - 只有确认后的 GET/HEAD 能进入真实网络，失败或取消不自动重试。
  */
 export async function downloadResponseFull(
   kind: ExecKind,
@@ -274,6 +274,8 @@ export async function downloadResponseFull(
   req: ExecRequest,
   opts: { defaultName?: string; signal?: AbortSignal } = {},
 ): Promise<ExecDownloadResult> {
+  if (!['GET', 'HEAD'].includes(req.method))
+    return { ok: false, error: '重新请求仅支持 GET / HEAD，请手动核对其他方法。' }
   if (kind !== 'http' && kind !== 'sse')
     return { ok: false, error: '当前协议暂不支持独立完整下载（仅 HTTP / SSE 响应可完整下载）' }
   if (mode === 'sim')

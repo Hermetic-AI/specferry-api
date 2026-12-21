@@ -2,6 +2,7 @@ package io.specferry.apps.server.api;
 
 import io.specferry.apps.server.api.dto.ImportOpenApiResponse;
 import io.specferry.apps.server.api.dto.OpenApiExportFile;
+import io.specferry.apps.server.api.dto.OpenApiExportPreview;
 import io.specferry.apps.server.service.ImportExportService;
 import io.specferry.apps.server.service.ChangeValidationException;
 import org.springframework.http.MediaType;
@@ -35,7 +36,7 @@ public class ImportExportController {
     /** 与变更提交共用同一幂等键请求头。 */
     public static final String IDEMPOTENCY_KEY_HEADER = ChangeController.IDEMPOTENCY_KEY_HEADER;
 
-    /** 导出存在 blocked 级损失时的条目数响应头（P0 简化：只报数量，不逐条列出）。 */
+    /** 导出后仍需核对的损失条目数，明细由预览提供。 */
     public static final String EXPORT_WARNINGS_HEADER = "X-Specferry-Export-Warnings";
 
     private static final String HEADER_CONTENT_DISPOSITION = "Content-Disposition";
@@ -108,8 +109,7 @@ public class ImportExportController {
      * @param lineId         协作线 ID
      * @param format         输出格式，json（默认）或 yaml
      * @param authentication 已认证主体（安全链保证存在）
-     * @return 文档文本；Content-Disposition 附件名 openapi.json/yaml，存在 blocked 级损失时
-     *         置 {@link #EXPORT_WARNINGS_HEADER} 为条目数（仍正常返回文档）
+     * @return 无冲突时返回文档文本，有冲突时要求先预览并选择保留对象
      */
     @GetMapping(PATH_EXPORT)
     public ResponseEntity<String> exportOpenApi(
@@ -117,13 +117,35 @@ public class ImportExportController {
             @PathVariable String lineId,
             @RequestParam(name = "format", defaultValue = "json") String format,
             Authentication authentication) {
-        OpenApiExportFile file = importExportService.exportOpenApi(projectId, lineId, format,
-                authentication.getName());
+        return download(importExportService.exportOpenApi(projectId, lineId, format, authentication.getName()));
+    }
+
+    @GetMapping(PATH_EXPORT + "/preview")
+    public OpenApiExportPreview previewExport(@PathVariable String projectId,
+            @PathVariable String lineId, Authentication authentication) {
+        return importExportService.previewExport(projectId, lineId, authentication.getName(), null);
+    }
+
+    @PostMapping(PATH_EXPORT + "/preview")
+    public OpenApiExportPreview previewSelection(@PathVariable String projectId,
+            @PathVariable String lineId, @RequestBody OpenApiExportPreview.Selection selection,
+            Authentication authentication) {
+        return importExportService.previewExport(projectId, lineId, authentication.getName(), selection);
+    }
+
+    @PostMapping(PATH_EXPORT)
+    public ResponseEntity<String> exportSelection(@PathVariable String projectId,
+            @PathVariable String lineId, @RequestBody OpenApiExportPreview.Selection selection,
+            @RequestParam(name = "format", defaultValue = "json") String format, Authentication authentication) {
+        return download(importExportService.exportOpenApi(projectId, lineId, format, authentication.getName(), selection));
+    }
+
+    private static ResponseEntity<String> download(OpenApiExportFile file) {
         ResponseEntity.BodyBuilder response = ResponseEntity.ok()
                 .contentType(MediaType.parseMediaType(file.contentType()))
                 .header(HEADER_CONTENT_DISPOSITION, "attachment; filename=\"" + file.filename() + "\"");
-        if (file.blockedLossCount() > 0) {
-            response.header(EXPORT_WARNINGS_HEADER, String.valueOf(file.blockedLossCount()));
+        if (file.warningCount() > 0) {
+            response.header(EXPORT_WARNINGS_HEADER, String.valueOf(file.warningCount()));
         }
         return response.body(file.body());
     }

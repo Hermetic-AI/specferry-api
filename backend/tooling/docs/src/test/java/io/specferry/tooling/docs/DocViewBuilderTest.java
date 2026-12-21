@@ -127,6 +127,29 @@ class DocViewBuilderTest {
     class OperationBody {
 
         @Test
+        void rendersRequestAndResponseFromThisRevisionWithoutExamplesOrRecursiveExpansion() throws Exception {
+            var operation = new StoredObject(ObjectId.of(ID_OPERATION), ObjectKind.OPERATION, null, "a",
+                    (ObjectNode) MAPPER.readTree("""
+                    {"contract":{"method":"POST","path":"/orders",
+                      "requestBody":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/Order"}}}},
+                      "responses":{"201":{"content":{"application/json":{"schema":{"type":"array","items":{
+                        "type":"object","properties":{"createdId":{"type":"string","description":"<created>"}}
+                      }}}}},"400":{"content":{"application/json":{"schema":{"$ref":"#/components/schemas/Missing"}}}}}
+                    },"execution":{"body":"private-value"}}
+                    """));
+            var schema = new StoredObject(ObjectId.of(ID_SCHEMA), ObjectKind.SCHEMA, null, "b",
+                    (ObjectNode) MAPPER.readTree("""
+                    {"name":"Order","schema":{"type":"object","required":["sku"],"properties":{
+                      "sku":{"type":"string","example":"private-value"},
+                      "children":{"type":"array","items":{"$ref":"#/components/schemas/Order"}}}}}
+                    """));
+            String body = sectionOf(renderer().render(List.of(operation, schema), 3, "成员站"), ID_OPERATION).bodyHtml();
+            assertThat(body).contains("请求体", "application/json", "Order", "sku", "必填", "响应 201",
+                            "createdId", "&lt;created&gt;", "Missing", "未解析")
+                    .doesNotContain("private-value", "<created>").hasSizeLessThan(5000);
+        }
+
+        @Test
         void followsRenderingRuleOrder() {
             String body = sectionOf(renderSample(), ID_OPERATION).bodyHtml();
 

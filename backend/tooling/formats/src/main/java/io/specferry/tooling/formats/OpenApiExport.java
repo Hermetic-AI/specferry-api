@@ -14,11 +14,14 @@ import java.util.Objects;
  * @param document OpenAPI 3.x 文档树
  * @param losses   导出降级项（如非 http 协议对象被跳过、manual.descriptionFile 无法内联）
  */
-public record OpenApiExport(JsonNode document, List<ImportLoss> losses) {
+public record OpenApiExport(JsonNode document, List<ImportLoss> losses, List<Conflict> conflicts) {
+    public record Candidate(String id, String name) {}
+    public record Conflict(String method, String path, List<Candidate> candidates) {}
 
     public OpenApiExport {
         Objects.requireNonNull(document, "document must not be null");
         Objects.requireNonNull(losses, "losses must not be null");
         losses = List.copyOf(losses);
+        conflicts = List.copyOf(conflicts);
     }
 }

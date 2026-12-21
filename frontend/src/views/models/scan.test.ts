@@ -44,3 +44,21 @@ it('omits values and uncertain array types', () => {
     properties: { secret: { type: 'string' }, mixed: { type: 'array', items: {} } },
   })
 })
+
+it('reads literal Spring RequestMapping methods and skips unresolved prefixes', () => {
+  const r = scan([
+    {
+      name: 'Travel.java',
+      text: `@RequestMapping(value="/portal/general") class TravelController {
+ @RequestMapping(value="/getToken",method=RequestMethod.POST,produces=MediaType.APPLICATION_JSON_VALUE)
+ public TokenResponse token(@RequestBody TokenRequest request){}
+ @RequestMapping("/unspecified") public String other(){}
+ }
+ @RequestMapping(Paths.BASE) class OtherController { @GetMapping("/test") public String test(){} }`,
+    },
+  ])
+  expect(r.apis).toHaveLength(1)
+  expect(r.apis[0]).toMatchObject({ method: 'POST', path: '/portal/general/getToken' })
+  expect([...r.refs].sort()).toEqual(['TokenRequest', 'TokenResponse'])
+  expect(r.warnings).toHaveLength(2)
+})

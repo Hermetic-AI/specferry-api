@@ -12,9 +12,9 @@ import { defaults, groups } from '@/mocks/apis'
 import type { ApiItem, AuthConfig, HttpMethod, ParamRow } from '@/mocks/apis'
 import type { ConversionResult, ImportPreview } from './types'
 import { operationSections } from '@/utils/apiDocumentation'
+import { planOpenApiExport, type OpenApiSelection } from './openapiPlan'
+import { schema as responseSchema } from '@/utils/docSchema'
 
-/** OpenAPI 可承载的 SpecFerry 方法：7 种 HTTP + SSE（以事件流响应表达） */
-const HTTP_METHODS: HttpMethod[] = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']
 /** OpenAPI operation 上的合法 method 键 */
 const OAPI_METHODS = ['get', 'post', 'put', 'patch', 'delete', 'options', 'head', 'trace'] as const
 type OapiMethod = (typeof OAPI_METHODS)[number]
@@ -58,10 +58,6 @@ function exportAuthSecurity(
       return undefined
   }
 }
-
-/** {{var}} → {var}（OpenAPI 路径参数写法） */
-const toOapiPath = (url: string): string =>
-  url.replace(/^\{\{baseUrl\}\}/, '').replaceAll(/\{\{(\w+)\}\}/g, '{$1}')
 
 /* ------------------------------------------------------------------ */
 /* JSON Schema 推断（导出侧：示例值 → schema；导入侧：schema → 示例）   */
@@ -129,16 +125,44 @@ function schemaToSample(
 }
 
 /** 文档内 $ref 解析（components/parameters、requestBody 复用定义） */
-function resolveRef(root: Record<string, unknown>, node: unknown): unknown {
-  if (!node || typeof node !== 'object') return node
-  const ref = (node as Record<string, unknown>).$ref
-  if (typeof ref !== 'string' || !ref.startsWith('#/')) return node
-  let cur: unknown = root
-  for (const seg of ref.slice(2).split('/')) {
-    const key = seg.replaceAll('~1', '/').replaceAll('~0', '~')
-    cur = cur && typeof cur === 'object' ? (cur as Record<string, unknown>)[key] : undefined
+function resolveRef(root: Record<string, unknown>, node: unknown, warnings?: string[]): unknown {
+  const seen = new Set<string>()
+  while (node && typeof node === 'object') {
+    const ref = (node as Record<string, unknown>).$ref
+    if (typeof ref !== 'string') break
+    if (!ref.startsWith('#/')) {
+      warnings?.push('未解析文档外引用，请在导入前内联定义')
+      return undefined
+    }
+    if (seen.has(ref) || seen.size >= 64) {
+      warnings?.push(`无法展开引用 ${ref}，请在导入前内联定义`)
+      return undefined
+    }
+    seen.add(ref)
+    node = root
+    for (const seg of ref.slice(2).split('/')) {
+      const key = seg.replaceAll('~1', '/').replaceAll('~0', '~')
+      node = node && typeof node === 'object' && Object.hasOwn(node, key)
+        ? (node as Record<string, unknown>)[key] : undefined
+    }
+    if (!node) warnings?.push(`缺少引用 ${ref}，请在导入前补齐`)
   }
-  return cur
+  return node
+}
+
+/** 在字段展开、示例推断之前检查嵌套引用。示例值中的 $ref 是数据，不作为契约读取。 */
+function checkReferences(root: Record<string, unknown>, warnings: string[]) {
+  const seen = new WeakSet<object>()
+  const pending: unknown[] = [root.paths, root.components]
+  while (pending.length > 0) {
+    const node = pending.pop()
+    if (!node || typeof node !== 'object' || seen.has(node)) continue
+    seen.add(node)
+    if (Object.hasOwn(node, '$ref')) resolveRef(root, node, warnings)
+    for (const [key, value] of Object.entries(node)) {
+      if (!['example', 'examples', 'default', 'enum'].includes(key)) pending.push(value)
+    }
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -146,7 +170,7 @@ function resolveRef(root: Record<string, unknown>, node: unknown): unknown {
 /* ------------------------------------------------------------------ */
 
 /** 导出选项：format 决定产物文本；baseUrl 作为 servers[0]；title 进 info.title */
-export interface OpenApiExportOptions {
+export interface OpenApiExportOptions extends OpenApiSelection {
   format: 'json' | 'yaml'
   title?: string
   baseUrl?: string
@@ -167,8 +191,8 @@ function toOapiParam(rows: ParamRow[], where: 'path' | 'query' | 'header'): unkn
 
 /** 导出集合（或单接口数组）为 OpenAPI 3.1 文档 */
 export function exportOpenApi(apis: ApiItem[], opts: OpenApiExportOptions): ConversionResult {
-  const warnings: string[] = []
-  const skipped: string[] = []
+  const { selected, warnings, skipped, blocked, schemas, refs } = planOpenApiExport(apis, opts)
+  if (blocked.length) return { warnings: [...blocked, ...warnings], skipped }
   const paths: Record<string, Record<string, unknown>> = {}
   let disabledRows = 0
   const collector: SchemeCollector = {
@@ -179,18 +203,10 @@ export function exportOpenApi(apis: ApiItem[], opts: OpenApiExportOptions): Conv
     unsupported: [],
   }
 
-  for (const x of apis) {
-    const isHttp = HTTP_METHODS.includes(x.m)
+  for (const { api: x, method: verb, path } of selected) {
     const isSse = x.m === 'SSE'
-    if (!isHttp && !isSse) {
-      skipped.push(`${x.m} · ${x.name}（${x.url}）`)
-      continue
-    }
-    const path = toOapiPath(x.url)
-    const sseMethod = (x.config?.transport ?? 'GET').toUpperCase() === 'POST' ? 'post' : 'get'
-    const method = isSse ? sseMethod : (x.m.toLowerCase() as OapiMethod)
+    const method = verb.toLowerCase()
     const slot = (paths[path] ??= {})
-    if (slot[method]) warnings.push(`路径冲突：${method.toUpperCase()} ${path} 重复，后者覆盖前者`)
 
     const parameters = [
       ...toOapiParam(
@@ -210,12 +226,27 @@ export function exportOpenApi(apis: ApiItem[], opts: OpenApiExportOptions): Conv
     ]
     disabledRows += [...x.params, ...x.headers].filter((r) => r[4]).length
 
+    const responses: Record<string, {description: string; content?: Record<string, unknown>}> = {}
+    for (const section of x.docSections ?? []) {
+      const match = /^响应 ([1-5][0-9X]{2}|default)(?: · (.+))?$/i.exec(section.title)
+      if (!match) continue
+      const response = (responses[match[1]!] ??= { description: section.description || '响应' })
+      if (match[2]) {
+        response.content ??= {}
+        response.content[match[2]] = { schema: responseSchema(section.fields, false) }
+      }
+    }
+    for (const [status, id] of Object.entries(x.modelRefs?.responses ?? {})) {
+      if (!refs.has(id) || !/^([1-5][0-9X]{2}|default)$/i.test(status)) continue
+      responses[status] = { description: '响应', content: { 'application/json': { schema: refs.get(id) } } }
+    }
     const op: Record<string, unknown> = {
+      operationId: x.operationId || undefined,
       tags: [groups[x.g] ?? '未分组'],
       summary: x.name,
       description: x.description || (isSse ? 'SSE 事件流：订阅服务端推送事件（text/event-stream）。' : undefined),
       parameters: parameters.length ? parameters : undefined,
-      responses: {
+      responses: Object.keys(responses).length ? responses : {
         '200': {
           description: isSse ? '事件流' : '成功响应',
           content: isSse
@@ -225,7 +256,9 @@ export function exportOpenApi(apis: ApiItem[], opts: OpenApiExportOptions): Conv
       },
     }
     // 请求体：有 body 的写方法（含 POST SSE）才携带（JSON Schema 化；非 JSON 降级 text/plain）
-    if (!['GET', 'HEAD', 'DELETE'].includes(x.m) && x.body.trim()) {
+    if (x.modelRefs?.request) {
+      op.requestBody = { content: { 'application/json': { schema: refs.get(x.modelRefs.request) } } }
+    } else if (!['GET', 'HEAD', 'DELETE'].includes(x.m) && x.body.trim()) {
       let schema: unknown
       try {
         schema = inferSchema(JSON.parse(x.body))
@@ -252,7 +285,7 @@ export function exportOpenApi(apis: ApiItem[], opts: OpenApiExportOptions): Conv
   if (disabledRows) warnings.push(`${disabledRows} 行被禁用的参数/请求头未导出`)
   if (skipped.length)
     warnings.push(
-      `OpenAPI 仅覆盖 HTTP 语义：${skipped.length} 个 WS/MCP/A2A 接口被跳过，详见损失清单`,
+      `${skipped.length} 个接口未导出，详见损失清单`,
     )
 
   const hasSchemes = Object.keys(collector.schemes).length > 0
@@ -261,7 +294,9 @@ export function exportOpenApi(apis: ApiItem[], opts: OpenApiExportOptions): Conv
     info: { title: opts.title ?? 'SpecFerry 集合', version: '1.0.0' },
     servers: opts.baseUrl ? [{ url: opts.baseUrl }] : undefined,
     paths,
-    components: hasSchemes ? { securitySchemes: collector.schemes } : undefined,
+    components: hasSchemes || Object.keys(schemas).length
+      ? { securitySchemes: hasSchemes ? collector.schemes : undefined,
+          schemas: Object.keys(schemas).length ? schemas : undefined } : undefined,
   }
   // 清理 undefined 字段（JSON.stringify 会自动丢，YAML dump 需要显式）
   const clean = JSON.parse(JSON.stringify(doc)) as Record<string, unknown>
@@ -406,6 +441,7 @@ export function parseOpenApiDocument(root: Record<string, unknown>): ImportPrevi
     return 0
   }
   const apis: ApiItem[] = []
+  checkReferences(root, warnings)
   for (const { path, method, op, pathItem } of eachOperation(root)) {
     if (!['get', 'post', 'put', 'patch', 'delete', 'head', 'options'].includes(method)) {
       warnings.push(`跳过 ${method.toUpperCase()} ${path}（SpecFerry 暂不支持该 HTTP 方法）`)
@@ -413,9 +449,10 @@ export function parseOpenApiDocument(root: Record<string, unknown>): ImportPrevi
     }
     // SSE 识别：任一响应含 text/event-stream
     const responses = (op.responses ?? {}) as Record<string, Record<string, unknown>>
-    const isSse = Object.values(responses).some(
-      (r) => r && typeof r === 'object' && 'text/event-stream' in ((r.content ?? {}) as object),
-    )
+    const isSse = Object.values(responses).some((raw) => {
+      const r = resolveRef(root, raw) as Record<string, unknown> | undefined
+      return !!r?.content && typeof r.content === 'object' && 'text/event-stream' in r.content
+    })
     const params: ParamRow[] = []
     const headers: ParamRow[] = []
     // 合并路径级和操作级参数：同位置同名时操作级优先
@@ -489,6 +526,7 @@ export function parseOpenApiDocument(root: Record<string, unknown>): ImportPrevi
     const isSsePost = isSse && method === 'post'
     apis.push({
       g: groupOf(op),
+      operationId: typeof op.operationId === 'string' ? op.operationId : undefined,
       description: typeof op.description === 'string' ? op.description : '',
       docSections: operationSections(root, op, [...paramMap.values()]),
       m: isSse ? 'SSE' : (method.toUpperCase() as HttpMethod),
@@ -510,7 +548,7 @@ export function parseOpenApiDocument(root: Record<string, unknown>): ImportPrevi
   }
   for (const t of unknownTags) warnings.push(`分组「${t}」在当前集合中不存在，接口已归入第 0 组`)
   if (!apis.length) warnings.push('文档中没有可导入的 operation')
-  return { apis, envsHint, warnings }
+  return { apis, envsHint, warnings: [...new Set(warnings)] }
 }
 
 /** 导入格式能力说明（矩阵页复用） */

@@ -156,6 +156,7 @@ public class DocViewBuilder implements DocRenderer {
             Objects.requireNonNull(object, "objects 含 null 元素");
         }
         List<StoredObject> sorted = objects.stream().sorted(OBJECT_ORDER).toList();
+        SchemaFields fields = new SchemaFields(sorted);
 
         List<DocSection> sections = new ArrayList<>(sorted.size());
         StoredObject settings = null;
@@ -172,7 +173,7 @@ public class DocViewBuilder implements DocRenderer {
                 case FOLDER -> sections.add(new DocSection(object.id().value(), object.kind().code(),
                         parentIdText(object), object.orderKey(), folderTitle(object), EMPTY_CELL));
                 case OPERATION -> sections.add(new DocSection(object.id().value(), object.kind().code(),
-                        parentIdText(object), object.orderKey(), operationTitle(object), operationBody(object)));
+                        parentIdText(object), object.orderKey(), operationTitle(object), operationBody(object, fields)));
                 case SCHEMA -> sections.add(new DocSection(object.id().value(), object.kind().code(),
                         parentIdText(object), object.orderKey(), schemaTitle(object), schemaBody(object)));
                 case DOCUMENT -> sections.add(new DocSection(object.id().value(), object.kind().code(),
@@ -312,11 +313,13 @@ public class DocViewBuilder implements DocRenderer {
     // operation body：端点代码块 → 参数表 → 响应列表 → manual.description → 认证占位
     // ------------------------------------------------------------------
 
-    private static String operationBody(StoredObject object) {
+    private static String operationBody(StoredObject object, SchemaFields fields) {
         StringBuilder body = new StringBuilder(256);
         appendEndpointBlock(body, object);
         appendParameterTable(body, object);
-        appendResponseList(body, object);
+        JsonNode notes = object.payload().path(KEY_MANUAL).path("fieldDescriptions");
+        fields.append(body, "请求体", payloadChild(object, KEY_CONTRACT, "requestBody"), notes);
+        appendResponseList(body, object, fields, notes);
         appendManualDescription(body, object);
         appendAuthPlaceholder(body, object);
         return body.toString();
@@ -365,6 +368,11 @@ public class DocViewBuilder implements DocRenderer {
 
     /** 示例列取值：contract.parameters[].example 优先，缺省回落 execution.pathValues[name]。 */
     private static String parameterExample(JsonNode parameter, String name, JsonNode pathValues) {
+        String in = parameter.path(KEY_PARAM_IN).asText("");
+        if ("header".equalsIgnoreCase(in) || "cookie".equalsIgnoreCase(in)
+                || name != null && name.matches("(?i).*(token|password|passwd|secret|credential|api[-_]?key|signature|密钥|密码).*")) {
+            return EMPTY_CELL;
+        }
         JsonNode example = parameter.get(KEY_PARAM_EXAMPLE);
         if (example != null && example.isValueNode()) {
             return example.asText("");
@@ -378,7 +386,7 @@ public class DocViewBuilder implements DocRenderer {
         return EMPTY_CELL;
     }
 
-    private static void appendResponseList(StringBuilder body, StoredObject object) {
+    private static void appendResponseList(StringBuilder body, StoredObject object, SchemaFields fields, JsonNode notes) {
         JsonNode responses = payloadChild(object, KEY_CONTRACT, KEY_RESPONSES);
         if (responses == null || !responses.isObject() || responses.isEmpty()) {
             return;
@@ -413,6 +421,9 @@ public class DocViewBuilder implements DocRenderer {
         }
         if (items.length() > 0) {
             body.append(H3_RESPONSES).append(RESPONSES_LIST_HEAD).append(items).append(LIST_TAIL);
+        }
+        for (String status : statuses) {
+            fields.append(body, "响应 " + status, responses.get(status), notes);
         }
     }
 

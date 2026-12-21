@@ -1,5 +1,9 @@
 <script setup lang="ts">
-import { onlineActions } from '@/composables/onlineActions' 
+import { pendingNames } from '../models/sourcePlan'
+import { bindSchema, responseCheck } from '../models/projectBindings'
+import { generateSample } from '@/utils/endpointChecks'
+import { dependencies } from '../models/references'
+import { onlineActions, writing } from '@/composables/onlineActions'
 /**
  * 接口调试台（原型 desktopRender() + request() + response() 的 1:1 移植，L311-603）
  * 结构：.tabstrip 多标签 → section.req（标题区 / UrlBar / 执行位置 / 请求页签 / 请求面板）→ section#response。
@@ -10,6 +14,9 @@ import { onlineActions } from '@/composables/onlineActions'
 import { computed, provide, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import ApiOverview from './ApiOverview.vue'
+import AssistantPanel from './AssistantPanel.vue'
+import { debugAddress } from '@/utils/debugAddress'
+import LeaveDraftDialog from '@/components/domain/LeaveDraftDialog.vue'
 import ApiDocumentation from './ApiDocumentation.vue'
 import ApiChecks from './ApiChecks.vue'
 import { useEndpointActions } from '@/composables/useEndpointActions'
@@ -51,7 +58,7 @@ import { useWorkspace } from '@/stores/workspace'
 import { useUi } from '@/stores/ui'
 import { displayName, specialTabs, tools, type AuthConfig, type BodyType } from '@/mocks/apis'
 import { fileKey, readFileBase64, setCachedFile } from '@/storage/filecache'
-import { resolveVars, type ResolveResult } from '@/vars/resolve'
+import type { ResolveResult } from '@/vars/resolve'
 import { maskText } from '@/vars/mask'
 import {
   parseGraphqlSchema,
@@ -65,6 +72,9 @@ import { EXEC_MODE_LABEL, execModeSupport, availableExecModes, type ExecMode } f
 import { PHASE_ADVICE, type ExecPhase } from '@/exec/types'
 import { parseJsonLoose, splitJsonParts, type JsonTextPart } from '@/utils/json'
 
+import { useDefinitionDrafts } from '@/stores/definitionDrafts'
+import DebugDivider from './DebugDivider.vue'
+import { useMediaQuery } from '@vueuse/core'
 import { onlineEditor } from '@/composables/useOnlineWorkbench'
 const { canExportMarkdown, exportMarkdown } = useEndpointActions()
 const { mode, openDetail, showList } = useApiNavigation()
@@ -72,6 +82,34 @@ const detailTabs = [['doc','文档'],['edit','编辑'],['debug','调试'],['case
 const team = useDataSource().mode.value === 'online'
 provide(onlineEditor, team)
 const apis = team ? useOnlineApis() : useApis()
+const drafts = useDefinitionDrafts()
+function closeDetail(index: number) {
+  const id = apis.items[index]?.id
+  if (!id) return
+  const close = () => {
+    const i = apis.items.findIndex(item => item.id === id)
+    if (i < 0) return
+    if (!team && apis.items[i]?.scratch) {
+      const scope = drafts.scope
+      ui.openModal({
+        title:'快捷请求尚未保存', component:LeaveDraftDialog,
+        props:{scratch:true, count:1, action:'关闭',
+          onChoose:(choice:'edit'|'keep'|'discard')=>{
+            ui.closeModal()
+            if (drafts.scope !== scope || apis.items[i]?.id !== id) return
+            if (choice === 'keep') return showList()
+            if (choice === 'edit') return openDetail(i, 'debug')
+            apis.discardScratch(id)
+            if (!apis.items.length) showList()
+          },
+        },
+      })
+    } else if (apis.opened.length === 1) showList()
+    else apis.closeTab(i)
+  }
+  drafts.guard(drafts.entries.has(drafts.key(id)) ? [id] : [], '关闭', close,
+    () => openDetail(apis.items.findIndex(item => item.id === id), 'edit'))
+}
 const project = useProject()
 const workspace = useWorkspace()
 const saveDetails = ref(false)
@@ -91,9 +129,12 @@ async function copyName() {
 const showSample = ref(false)
 watch(() => apis.item().id, () => { showSample.value = false })
 const dataSource = useDataSource()
+const assistant = ref<InstanceType<typeof AssistantPanel>>()
 const platform = usePlatform()
 const { siteStatus } = useSiteVersion()
-const models = useModels()
+const localModels = team ? undefined : useModels()
+const models = computed(() => localModels?.models ??
+  dataSource.onlineObjects.value.filter(o => o.kind === 'schema'))
 const session = useSession()
 const ui = useUi()
 /** 开发代理仅在 Vite dev / preview server 可用（构建产物无此中间件） */
@@ -226,9 +267,18 @@ const assertResultGroups = computed(() => {
   }
 })
 /* P1·05：仅用当前响应试算（dryRunAssertions 纯计算，不发送 / 不写历史 / 不改 liveRow） */
+const trials = new WeakMap<object, DryRunAssertionOutcome>()
 const dryRunResult = ref<DryRunAssertionOutcome | null>(null)
+watch(() => apis.liveRow, row => {
+  dryRunResult.value = row ? trials.get(row) ?? null : null
+})
 function onDryRun(): void {
   dryRunResult.value = apis.dryRunAssertions()
+  if (apis.liveRow) trials.set(apis.liveRow, dryRunResult.value)
+}
+function dismissTrial() {
+  dryRunResult.value = null
+  if (apis.liveRow) trials.delete(apis.liveRow)
 }
 
 /** 未发送时响应区展示内置示例数据，须明确标注来源（A08） */
@@ -353,13 +403,12 @@ interface FieldIssue {
 /** 发送前变量检查：URL、启用参数、认证、请求头、正文（含表单 / GraphQL）与地址解析预览 */
 const resolvePreview = computed(() => {
   const cur = x.value
-  const layers = apis.layersFor(apis.current)
   const issues: FieldIssue[] = []
   const used: { name: string; value: string; source: string; secret: boolean }[] = []
   const seen = new Set<string>()
   const hasVar = (s: unknown): boolean => typeof s === 'string' && s.includes('{{')
   const collect = (field: string, raw: string): ResolveResult => {
-    const r = resolveVars(String(raw ?? ''), layers)
+    const r = apis.resolveDetail(String(raw ?? ''))
     used.push(...r.used)
     for (const u of r.unresolved) {
       const sig = field + '|' + u.raw + '|' + (u.reason ?? '') + '|' + (u.chain?.join('>') ?? '')
@@ -590,8 +639,15 @@ const formatItems = computed(() => [
 ])
 
 /** 响应对象（真实响应优先，未发送回退模拟示例；响应体 / JSON 视图共用） */
-const sampleObj = computed(() => apis.responseBody)
-const rawText = computed(() => apis.responseRaw)
+const savedExample = computed(() => {
+  if (!team || !showSampleNotice.value) return ''
+  const choices = x.value.docSections?.filter(s => s.title.startsWith('响应 ') && s.fields.length) ?? []
+  const section = choices.find(s => s.title.startsWith('响应 ' + respBindStatus.value + ' · ')) ?? choices[0]
+  return section ? generateSample(section.fields) : ''
+})
+const sampleObj = computed(() => team && showSampleNotice.value
+  ? JSON.parse(savedExample.value || 'null') : apis.responseBody)
+const rawText = computed(() => team && showSampleNotice.value ? savedExample.value : apis.responseRaw)
 
 /** A2A Agent Card 结构化展示：合法 JSON 走 JsonViewer，否则回退原文 */
 const agentCardJson = computed<unknown>(() => {
@@ -653,6 +709,12 @@ function onJsonAssert(rule: {
 const respBindStatus = ref('200')
 const boundStatusList = computed(() => Object.keys(x.value.modelRefs?.responses ?? {}))
 const respModelId = computed(() => x.value.modelRefs?.responses?.[respBindStatus.value] ?? '')
+const responseFields = computed(() => {
+  const row = apis.liveRow
+  if (!team || !row?.status || row.sim || row.fromExample || row.notSent || row.truncated ||
+    row.bodyBase64 || row.sse || apis.loading) return ''
+  return responseCheck(x.value, row.status, row.bodyText, dataSource.onlineObjects.value)
+})
 const statusOptions = computed<string[]>(() => {
   const set = new Set<string>(['200', '201', '204', '400', '401', '404', '500', respBindStatus.value])
   for (const ex of x.value.examples ?? []) set.add(String(ex.status))
@@ -663,13 +725,31 @@ const statusOptions = computed<string[]>(() => {
 })
 const boundResponseSummary = computed(() =>
   boundStatusList.value
-    .map((s) => `${s}→${models.models.find((m) => m.id === x.value.modelRefs?.responses?.[s])?.name ?? '（已删除模型）'}`)
+    .map((s) => `${s}→${models.value.find((m) => m.id === x.value.modelRefs?.responses?.[s])?.name ?? '（已删除模型）'}`)
     .join('，'),
 )
 
-function onBindModel(kind: 'request' | 'response', status: string, modelId: string): void {
-  apis.setModelRef(kind, status, modelId)
-  if (session.can('design')) ui.toast(modelId ? '已绑定模型' : '已解除模型绑定')
+function onBindModel(kind: 'request' | 'response', status: string, event: Event): void {
+  const select = event.target as HTMLSelectElement
+  const modelId = select.value
+  if (!team) {
+    apis.setModelRef(kind, status, modelId)
+    if (designer.value) ui.toast(modelId ? '已绑定模型' : '已解除模型绑定')
+    return
+  }
+  // Keep showing the last saved selection until the server snapshot confirms the write.
+  select.value = kind === 'request' ? x.value.modelRefs?.request ?? '' : respModelId.value
+  if (!designer.value || writing.value) return
+  try {
+    const change = bindSchema(dataSource.onlineObjects.value, x.value.id ?? '', kind, status, modelId)
+    const model = models.value.find(m => m.id === modelId)
+    const target = kind === 'request' ? '请求体' : '响应 ' + status
+    const action = model ? '替换 JSON 结构为模型 ' + model.name : '移除 JSON 模型引用'
+    if (window.confirm(`${x.value.name} · ${target}\n${action}，立即保存到 ${platform.currentLine?.name} r${dataSource.onlineRev.value}？`))
+      void onlineActions().submit([change], '模型绑定已保存')
+  } catch (e) {
+    ui.toast(e instanceof Error ? e.message : '无法绑定模型')
+  }
 }
 
 /* ---------------- D03 执行位置选择：按协议展示可用模式，不可用给原因 ---------------- */
@@ -696,7 +776,8 @@ function switchToAvailableMode(): void {
 const isTruncated = computed(
   () => !!apis.liveRow && apis.liveRow.truncated && !apis.liveRow.fromExample,
 )
-const downloadState = computed(() => apis.fullDownload)
+const downloadState = computed(() => apis.fullDownload.requestId === apis.liveRow?.requestId
+  ? apis.fullDownload : { status: 'idle', message: '' })
 const redirectHops = computed(() => apis.liveRow?.redirects ?? [])
 function maskRedirectUrl(u: string): string {
   return maskText(u, secretValues.value)
@@ -758,6 +839,17 @@ const onlineObjectId = computed(() => {
     return onlineStatus.value.onlineId
   }
 })
+const pendingModels = computed(() => {
+  if (!team) return []
+  const contract = dataSource.findOnlineById(x.value.id ?? '')?.raw.contract
+  const missing = pendingNames(contract)
+  const known = new Set(models.value.map(m => m.name))
+  for (const name of dependencies(contract)) if (!known.has(name)) missing.add(name)
+  return [...missing]
+})
+const returnTarget = computed(() => ({
+  from: 'api', operation: x.value.id, project: platform.projectId, line: platform.lineId,
+}))
 const canViewOnlineDiff = computed(
   () =>
     ['bound', 'remote-updated', 'pending'].includes(onlineBadge.value.state) &&
@@ -885,6 +977,8 @@ watch(() => apis.full, (full) => {
 })
 
 function onKey(e: KeyboardEvent): void {
+  if (e.defaultPrevented || e.repeat || e.isComposing || e.keyCode === 229 ||
+      ui.modal || ui.pop || document.querySelector('dialog[open], .inlineOverlay')) return
   if (mode.value === 'edit' && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's' && !ui.modal && !e.isComposing) {
     e.preventDefault()
     document.querySelector<HTMLButtonElement>('[data-save-document]')?.click()
@@ -895,13 +989,18 @@ function onKey(e: KeyboardEvent): void {
   if (e.defaultPrevented || e.isComposing || ui.modal || ui.pop || showSaveExample.value || requestHistory.value?.open) return
   const mod = e.ctrlKey || e.metaKey
   if (mod && e.key === 'Enter') {
+    if ((e.target as Element)?.closest?.('.cm-editor, .resbody, textarea')) return
     e.preventDefault()
-    apis.send()
+    if (!apis.loading && apis.canAct('send')) apis.send()
   } else if (mod && e.key.toLowerCase() === 's') {
     e.preventDefault()
     onSaveClick()
-  } else if (e.key === 'Escape' && apis.full) {
-    apis.toggleExpand()
+  } else if (e.key === 'Escape') {
+    if (apis.full) apis.toggleExpand()
+    else if (mobile.value && responseOnly.value) backToRequest()
+    else if (showExecution.value) showExecution.value = false
+    else if (varsOpen.value) varsOpen.value = false
+    else if (saveDetails.value) saveDetails.value = false
   }
 }
 
@@ -972,18 +1071,58 @@ function openTabList(anchor: EventTarget | null | undefined): void {
 // 切换标签时让活动标签滚入视野（原型 originalOpen）
 watch(() => [apis.current, apis.opened.length] as const, scrollActiveTab)
 
-// 发送完成后小屏滚到响应区（原型 send() 的 innerWidth < 761 分支）
-watch(
-  () => apis.loading,
-  (now, before) => {
-    if (before && !now && window.innerWidth < 761)
-      document.getElementById('response')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-  },
-)
+const splitPercent = ref<number | null>(null)
+const mobile = useMediaQuery('(max-width: 767px)')
+const responseOnly = ref(false)
+const mobileBack = ref<HTMLButtonElement>()
+function viewResponse() {
+  responseOnly.value = true
+  void nextTick(() => mobileBack.value?.focus({preventScroll:true}))
+}
+function backToRequest() {
+  responseOnly.value = false
+  void nextTick(() => document.querySelector<HTMLElement>('.req .address')?.focus({preventScroll:true}))
+}
+watch([mode, () => x.value.id], () => { responseOnly.value = false })
+watch([() => apis.liveRow, mobile], ([row], [previous]) => {
+  if (!row || row === previous) return
+  if (!resolvePreview.value?.unresolved.length) varsOpen.value = false
+  saveDetails.value = false
+  revealSecrets.value = false
+  showExecution.value = false
+  if (mobile.value && mode.value === 'debug') viewResponse()
+  void nextTick(() => {
+    const body = document.getElementById('response-panel')
+    if (body) body.scrollTop = 0
+  })
+})
+const httpTone = computed(() => {
+  const r = apis.liveRow
+  if (!r || r.fromExample) return 'sampleBadge'
+  if (!r.ok || r.status >= 500) return 'failBadge'
+  if (r.status >= 400) return 'warnBadge'
+  if (r.sim || r.status >= 300) return 'sampleBadge'
+  return 'passBadge'
+})
+const transport = computed(() => {
+  const r = apis.liveRow
+  if (!r || r.fromExample) return '示例预览 · 未发送'
+  if (r.notSent) return '未发送'
+  if (r.sim) return '未联网'
+  return r.status ? '已收到响应' : '未收到响应'
+})
+const addressParts = computed(() => debugAddress(apis.maskedUrlAt(apis.current)))
+const querySources = computed(() => {
+  const groups = new Map<string, number>()
+  for (const row of apis.effectiveQueryRowsAt(apis.current))
+    groups.set(row.source, (groups.get(row.source) ?? 0) + 1)
+  return [...groups].map(([k, n]) => k + ' ' + n).join('、')
+})
 </script>
 
 <template>
-  <ApiOverview v-if="mode === 'list'" />
+  <AssistantPanel v-if="team && platform.can('contract.read') && dataSource.onlineSnapshot.value" ref="assistant" />
+  <ApiOverview v-if="mode === 'list'" @ask="assistant?.open()" />
   <template v-else>
   <!-- 多标签（原型 .tabstrip；V02：目录/新建/溢出列表固定，仅中部标签滚动） -->
   <div class="row tabstrip">
@@ -1000,11 +1139,12 @@ watch(
     <div ref="tabScroll" class="tabScroll">
       <div
         v-for="i in apis.opened"
-        :key="i"
+        :key="apis.items[i]!.id"
         class="tabWrap"
         :class="{ active: i === apis.current }"
       >
         <button type="button" :title="apis.items[i]!.name" @click="openDetail(i)">
+          <span v-if="drafts.entries.has(drafts.key(apis.items[i]!.id))" class="draftDot" title="定义未保存" aria-label="定义未保存">●</span>
           <MethodBadge :m="apis.items[i]!.m" /><span class="cut">{{
             displayName(apis.items[i]!.m, apis.items[i]!.name)
           }}</span>
@@ -1015,7 +1155,7 @@ watch(
           class="icon"
           title="关闭标签"
           aria-label="关闭标签"
-          @click="apis.closeTab(i)"
+          @click="closeDetail(i)"
         >
           <AppIcon name="x" :size="14" />
         </button>
@@ -1055,20 +1195,36 @@ watch(
   </div>
 
   <nav class="endpointNav" aria-label="接口详情">
-    <button class="backList" @click="showList"><AppIcon name="chevron-left" :size="14"/>接口列表</button>
+    <button class="backList" aria-label="返回接口列表" title="返回接口列表" @click="showList">
+      <AppIcon name="chevron-left" :size="17" />
+    </button>
     <button v-for="[target, label] in detailTabs" :key="target" :aria-current="mode === target ? 'page' : undefined"
       @click="mode = target">{{ label }}</button>
     <span class="grow"></span>
+    <span v-if="team && dataSource.onlineSnapshot.value" class="mute desk cut" :title="x.id">
+      {{ platform.currentLine?.name }} · r{{ dataSource.onlineRev.value }}
+    </span>
+    <button v-if="assistant && mode === 'doc' && x.id && !isSpecial" class="downloadDoc"
+      title="问这个接口" aria-label="问这个接口" @click="assistant.open(x.id)">
+      <AppIcon name="bot" :size="16"/><span>问这个接口</span>
+    </button>
     <button v-if="mode === 'doc' && canExportMarkdown" class="downloadDoc" title="导出 Markdown" aria-label="导出 Markdown" @click="exportMarkdown(x)">
       <AppIcon name="download" :size="15"/><span>导出 Markdown</span>
     </button>
     <button v-if="mode === 'doc' && runner" class="quickDebug" @click="mode='debug'"><AppIcon name="play" :size="13"/>去调试</button>
   </nav>
-  <ApiDocumentation v-if="mode === 'doc' || mode === 'edit'" :key="x.id" :item="x" :editing="mode === 'edit'" @edit="mode='edit'" @saved="mode='doc'"/>
+  <div v-if="team && pendingModels.length" class="notice" role="status">
+    待补充模型 · {{ pendingModels.join('、') }}
+    <RouterLink v-if="designer" class="link" :to="{ path: '/formats', query: { ...returnTarget, target: 'online', source: 'code' } }">补充源码</RouterLink>
+    <span v-else>请联系项目编辑者补充</span>
+  </div>
+  <ApiDocumentation v-if="mode === 'doc' || mode === 'edit'" :key="drafts.key(x.id)" :item="x" :editing="mode === 'edit'" @edit="mode='edit'" @saved="mode='doc'"/>
   <ApiChecks v-else-if="mode === 'cases' || mode === 'mock'" :key="'checks-'+x.id" :item="x" :tab="mode" @debug="mode='debug'"/>
   <template v-else>
   <!-- 请求区（原型 section.req） -->
-  <section class="req">
+  <div class="debugPane" :class="{ expanded: apis.full, mobile, responseOnly }">
+  <section class="req" :class="{ manualSplit: splitPercent && !mobile }"
+    :style="splitPercent && !mobile ? { height: splitPercent + '%' } : {}">
     <div class="spread title">
       <div class="row">
         <h1 class="cut" :title="x.name">{{ x.name }}</h1>
@@ -1085,7 +1241,7 @@ watch(
         </button>
       </div>
       <div class="row">
-        <span v-if="team" class="mute" title="仅保存接口定义，调试值留在本机">{{ platform.can('contract.write') ? platform.currentProject?.displayName : '只读' }}</span>
+        <span v-if="team" class="mute debugScope" :title="platform.currentProject?.displayName">{{ platform.can('contract.write') ? platform.currentProject?.displayName + ' · 参数值仅本次调试' : '只读 · 无接口定义写入权限' }}</span>
         <button v-else
           class="plain stateControl" aria-live="polite" type="button" :aria-expanded="saveDetails" aria-controls="save-details"
           @click="saveDetails = !saveDetails">
@@ -1106,10 +1262,10 @@ watch(
           type="button"
           class="btn"
           :disabled="onlineReadOnly"
-          :title="team ? '保存到当前项目' : saveTargetText"
+          :title="team ? '保存名称、方法、路径和目录到团队项目。调试值和凭据不提交' : saveTargetText"
           @click="onSaveClick()"
         >
-          <AppIcon name="save" :size="16" />保存
+          <AppIcon name="save" :size="16" />{{ team ? '保存接口定义' : '保存' }}
         </button>
         <DropdownMenu v-if="!team && apis.canAct('more')" :items="moreItems" @select="onMore">
           <button type="button" class="icon" title="更多操作" aria-label="更多操作">
@@ -1186,7 +1342,7 @@ watch(
     </div>
 
     <div class="row urlrow">
-      <UrlBar />
+      <UrlBar @paste="varsOpen = true" />
       <button type="button" class="btn executionSummary" :aria-expanded="showExecution"
         aria-controls="execution" @click="showExecution = !showExecution">
         {{ apis.envRow[0] }} · {{ execModeLabel(apis.execMode) }}
@@ -1240,6 +1396,7 @@ watch(
     <div class="resolveHint hostLine">
       <AppIcon name="link" :size="14" />
       <code class="cut" :title="targetHost">{{ targetHost }}</code>
+      <button v-if="mobile && apis.liveRow" class="link" @click="viewResponse">查看响应</button>
       <button v-if="session.permitted('saveEnv')" type="button" class="link configureBase"
         :title="'配置' + apis.envRow[0] + '的前置 URL'" @click="configureBaseUrl">
         <AppIcon name="pencil" :size="13" />配置 baseUrl
@@ -1256,7 +1413,13 @@ watch(
     <div v-if="varsOpen" class="resolveHint varsDetail">
       <AppIcon name="code" :size="13" />
       <code>最终 URL　{{ finalUrlPreview }}</code>
+      <span v-if="addressParts" class="mute addressParts">
+        域名 {{ addressParts.origin }} · 路径 {{ addressParts.path }} · Query {{ addressParts.query.map(r => r[0]).join('、') || '无' }}
+        <template v-if="team">。保存接口定义只更新名称、方法、路径和目录。调试值和凭据不提交，本机用例单独保存。</template>
+        <template v-else>。{{ saveTargetText }}</template>
+      </span>
       <span v-if="secretValues.length" class="mute">{{ revealSecrets ? '正在显示密钥' : '密钥已掩码' }}</span>
+      <span v-if="querySources" class="mute">Query · {{ querySources }}。地址栏在前，同层按顺序保留，接口同名参数覆盖目录和集合。</span>
       <template v-if="resolvePreview">
       <button
         v-if="secretValues.length"
@@ -1657,15 +1820,20 @@ watch(
             <select
               class="field"
               style="width: 130px"
-              :disabled="!designer"
+              :disabled="!designer || (team && (writing || !models.length))"
               aria-label="请求体绑定模型"
               :value="x.modelRefs?.request ?? ''"
-              @change="onBindModel('request', '', ($event.target as HTMLSelectElement).value)"
+              @change="onBindModel('request', '', $event)"
             >
-              <option value="">不绑定</option>
-              <option v-for="m in models.models" :key="m.id" :value="m.id">{{ m.name }}</option>
+              <option value="">{{ team && !models.length ? '暂无模型' : '不绑定' }}</option>
+              <option v-for="m in models" :key="m.id" :value="m.id">{{ m.name }}</option>
             </select>
           </label>
+          <RouterLink v-if="team && x.modelRefs?.request" class="link" :to="{ path: '/models', query: { ...returnTarget, id: x.modelRefs.request } }">查看模型</RouterLink>
+          <template v-if="team && designer && !models.length">
+            <RouterLink class="link" :to="{ path: '/models', query: { ...returnTarget, tool: 'create' } }">新建模型</RouterLink>
+            <RouterLink class="link" :to="{ path: '/models', query: { ...returnTarget, tool: 'sample' } }">从示例提取</RouterLink>
+          </template>
           <label class="inlineOpt">
             超时(ms)
             <input
@@ -2257,7 +2425,7 @@ watch(
         <div v-if="dryRunResult" class="tablebox dryRunBox">
           <div class="spread dryRunHead">
             <b>试算 · 不发送请求</b>
-            <button type="button" class="link" @click="dryRunResult = null">收起试算结果</button>
+            <button type="button" class="link" @click="dismissTrial">收起试算结果</button>
           </div>
           <p class="mute dryRunNote">试算通过不代表真实执行：仅按最近一次响应对当前启用规则求值。</p>
           <p v-if="dryRunResult.warning" class="warn">{{ dryRunResult.warning }}</p>
@@ -2292,7 +2460,13 @@ watch(
   </section>
 
   <!-- 响应区（原型 section#response.col.res + response()） -->
+  <DebugDivider v-show="!mobile && !apis.full" @resize="splitPercent = $event" />
   <section id="response" class="col res">
+    <div v-if="mobile && responseOnly && !apis.full" class="mobileReturn row">
+      <button class="btn" ref="mobileBack" @click="backToRequest"><AppIcon name="chevron-left" :size="14"/>返回请求</button>
+      <span class="cut grow">{{ x.name }}</span>
+      <SendButton />
+    </div>
     <div class="spread reshead">
       <div class="row">
         <h2>响应</h2>
@@ -2301,19 +2475,14 @@ watch(
           <AppIcon name="activity" :size="14" />运行中
         </span>
         <span v-else-if="!apis.liveRow" class="badge idleBadge">未发送</span>
-        <span
-          v-else
-          class="badge"
-          :class="{
-            failBadge: !apis.liveRow.ok,
-            sampleBadge: apis.liveRow.fromExample,
-            passBadge: apis.liveRow.ok && !apis.liveRow.fromExample,
-          }"
-        >
-          <AppIcon :name="!apis.liveRow.ok && !apis.liveRow.fromExample ? 'x' : 'circle-check'" :size="14" />{{
-            apis.statusBadge
-          }}
-        </span>
+        <template v-else>
+          <span class="badge" :class="httpTone" role="status">
+            <AppIcon v-if="httpTone === 'passBadge'" name="circle-check" :size="14" />
+            {{ apis.statusBadge }}
+          </span>
+          <span class="transport">{{ transport }}</span>
+          <span v-if="apis.responseMasked" class="transport" title="正文已隐藏敏感值，断言和原文件下载仍使用原文">已脱敏</span>
+        </template>
         <span v-show="compactHeight && showSampleNotice" id="idle-target"></span>
         <span v-if="apis.liveRow && !apis.liveRow.fromExample" class="responseSource">
           {{ apis.liveRow.envName || '未记录环境' }} ·
@@ -2325,7 +2494,7 @@ watch(
           class="badge assertBadge"
           :class="'ak-' + apis.assertKind"
           :title="'断言结论：' + apis.assertSummary"
-        >{{ apis.assertSummary.replace(/^模拟 · /, '') }}</span>
+        >{{ apis.liveRow.fromExample || !apis.liveRow.status || apis.liveRow.notSent ? '未执行断言' : apis.assertSummary.replace(/^模拟 · /, '') }}</span>
         <button
           v-if="!apis.streamResponse && (apis.loading || apis.liveRow)"
           type="button"
@@ -2440,8 +2609,8 @@ watch(
               v-if="apis.canAct('download')"
               type="button"
               class="icon"
-              title="下载响应"
-              aria-label="下载响应"
+              :title="isTruncated ? '下载响应预览（仅保存已收到的部分）' : '下载响应'"
+              :aria-label="isTruncated ? '下载响应预览' : '下载响应'"
               @click="apis.downloadResponse()"
             >
               <AppIcon name="download" :size="15" />
@@ -2451,6 +2620,7 @@ watch(
 
         <details class="responseModels">
           <summary>响应模型 · {{ boundStatusList.length ? boundResponseSummary : '未绑定' }}</summary>
+          <p v-if="responseFields" role="status">{{ responseFields }}</p>
           <div class="row" style="gap: 6px; padding: 4px 2px; flex-wrap: wrap">
           <select
             class="field"
@@ -2464,14 +2634,16 @@ watch(
           <select
             class="field"
             style="width: 140px"
-            :disabled="!designer"
+            :disabled="!designer || (team && (writing || !models.length))"
             aria-label="响应绑定模型"
             :value="respModelId"
-            @change="onBindModel('response', respBindStatus, ($event.target as HTMLSelectElement).value)"
+            @change="onBindModel('response', respBindStatus, $event)"
           >
-            <option value="">不绑定</option>
-            <option v-for="m in models.models" :key="m.id" :value="m.id">{{ m.name }}</option>
+            <option value="">{{ team && !models.length ? '暂无模型' : '不绑定' }}</option>
+            <option v-for="m in models" :key="m.id" :value="m.id">{{ m.name }}</option>
           </select>
+          <RouterLink v-if="team && respModelId" class="link" :to="{ path: '/models', query: { ...returnTarget, id: respModelId } }">查看模型</RouterLink>
+          <RouterLink v-if="team && designer && !models.length" class="link" :to="{ path: '/models', query: { ...returnTarget, tool: 'create' } }">新建模型</RouterLink>
           <span v-if="boundStatusList.length" class="mute">已绑定：{{ boundResponseSummary }}</span>
         </div>
 
@@ -2522,16 +2694,16 @@ watch(
         <div v-if="isTruncated && !apis.streamResponse" class="notice dlFullBar">
           <b>响应正文已超过预览上限并截断</b>
           <span class="mute">
-            完整字节不会进入响应快照 / 历史；完整下载会重新发起一次请求（不自动重试写请求）。
+            下载响应预览只保存已收到的部分。{{ apis.downloadBlockReason }}
           </span>
           <button
             type="button"
             class="btn small"
-            :disabled="downloadState.status === 'running'"
+            :disabled="!!apis.downloadBlockReason || apis.fullDownload.status === 'running'"
             @click="apis.downloadFullResponse()"
           >
             <AppIcon name="download" :size="13" />{{
-              downloadState.status === 'running' ? '完整下载中…' : '完整下载'
+              downloadState.status === 'running' ? '重新请求中…' : '重新请求完整内容'
             }}
           </button>
           <span
@@ -2549,8 +2721,8 @@ watch(
           <template v-if="apis.stream || apis.streamResponse">发送或订阅后，事件流将在此显示。</template>
           <template v-else>
             发送后可查看实际响应。
-            <button class="link" type="button" :aria-expanded="showSample" aria-controls="response-panel"
-              @click="showSample = !showSample">{{ showSample ? '收起内置示例' : '查看内置示例' }}</button>
+            <button v-if="!team || savedExample" class="link" type="button" :aria-expanded="showSample" aria-controls="response-panel"
+              @click="showSample = !showSample">{{ showSample ? '收起' : '查看' }}{{ team ? '定义示例' : '内置示例' }}</button>
           </template>
         </div>
         </Teleport>
@@ -2710,6 +2882,7 @@ watch(
             :streaming="apis.loading"
             :truncated="isTruncated"
             :download-state="downloadState"
+            :download-block-reason="apis.downloadBlockReason"
             @download="apis.downloadFullResponse()"
           />
           <!-- 响应体：图片预览 / JSON pretty / 纯文本 -->
@@ -2736,6 +2909,7 @@ watch(
     </div>
   </section>
 
+  </div>
   <!-- P1·08：存为示例内联弹层（不新建组件文件；v-if 控制的覆盖层） -->
   <div
     v-if="showSaveExample"
@@ -2788,8 +2962,20 @@ watch(
 .endpointNav button { display:flex; align-items:center; gap:4px; white-space:nowrap; color:var(--text); height:100%; padding:0 2px; border-bottom:2px solid transparent; }
 .endpointNav button[aria-current], .endpointNav button:hover { color:var(--accent); }
 .endpointNav button[aria-current] { border-color:var(--accent);font-weight:650; }
-.endpointNav .backList { color:var(--muted);font-size:12px; }
-.endpointNav .backList::after {content:''; border-right:1px solid var(--line); height:15px; margin-left:14px}
+.endpointNav .backList {
+  justify-content: center;
+  color: var(--muted);
+  border: 0;
+  border-radius: 6px;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  margin-inline: -6px -8px;
+}
+.endpointNav .backList:hover, .endpointNav .backList:focus-visible {
+  background: var(--soft);
+  color: var(--ink);
+}
 .endpointNav .quickDebug {height:28px;padding:0 12px;background:var(--light);color:var(--accent);border-radius:6px;border:0}
 @media(max-height:680px){.endpointNav{height:36px}}
 @media(max-width:760px){.endpointNav{gap:13px}.endpointNav .downloadDoc span,.endpointNav .quickDebug{display:none}}
@@ -3165,7 +3351,66 @@ watch(
   gap: 14px;
   padding-bottom: 12px;
 }
-.resbody .codebox {
-  min-height: 240px;
+.draftDot {color:var(--orange);font-size:10px}
+.debugPane {display:flex;flex-direction:column;flex:1;min-height:0;min-width:0}
+.debugPane .req {padding-block:8px 0;max-height:65%;overflow:auto;display:flex;flex-direction:column}
+.debugPane .req > :not(.reqbody){flex-shrink:0}
+.debugPane .req .title {margin-bottom:6px}
+.debugPane .req .reqbody{resize:none;height:auto;max-height:23vh;min-height:62px;margin-top:4px}
+.debugPane .req.manualSplit {max-height:none}
+.debugPane .manualSplit .reqbody {max-height:none;flex:1}
+.debugPane .req > .tabs {height:36px;margin-top:0}
+.debugScope {overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:180px}
+.debugPane .res {border:0;min-height:0;overflow:auto;flex:1}
+.debugPane.expanded .req {display:none}
+.debugPane .reshead {min-height:40px;height:auto;gap:6px;padding-block:4px;flex-wrap:wrap}
+.debugPane .reshead > .row {gap:5px 10px}
+.debugPane .reshead > .tools {margin-left:auto;gap:4px}
+.transport {font-size:12px;color:var(--muted)}
+.warnBadge {color:var(--orange)}
+.debugPane .responseView > .tabs {height:34px;min-height:34px;margin-bottom:3px}
+.debugPane .responseModels {order:3;flex:none;margin-block:0}
+.debugPane .resbody {padding-bottom:4px}
+.debugPane .codebox {min-height:76px}
+.debugPane .assertFailBar {display:flex;gap:8px;padding:4px 10px;margin-block:0;max-height:64px;overflow:auto;flex:none}
+.debugPane .assertFailBar b {white-space:nowrap}
+.debugPane .assertFailBar .failLine {margin:0}
+.debugPane .varsDetail {padding:6px 10px}
+.addressParts {overflow-wrap:anywhere}
+@media (min-width:768px) and (max-height:830px) {
+  .debugPane:not(.expanded) .req:not(.manualSplit){max-height:44%}
+  .debugPane .req .reqbody {max-height:132px}
+  .debugPane .req .reqbody:focus-within {flex-shrink:0}
+  .debugPane .reshead .tools {gap:2px}
+  .debugPane .req:has(.varsDetail, .stateControl[aria-expanded=true], > .notice, .reqbody:focus-within):not(.manualSplit){max-height:70%}
+  .debugPane .req.manualSplit .reqbody {max-height:none}
+  .debugPane .req .urlrow :deep(.url),.debugPane .req .urlrow :deep(.send > button) {height:38px}
+  .debugPane .hostLine {padding:0}
+  .debugPane .req .title {margin-bottom:4px}
+  .debugPane .reshead .desk {display:none}
+  .debugPane .reshead > .row {gap:4px 7px}
+  .debugPane .reshead .badge {padding:3px 5px}
+  .debugPane .reshead h2 {font-size:14px}
+  .debugPane .responseView :deep(.jsonBar) {padding-block:2px;gap:6px}
+  .debugPane .responseView :deep(.jsonRow) {line-height:20px}
 }
+.debugPane.mobile .req {max-height:none;flex:1;overflow:auto;padding-bottom:8px}
+.debugPane.mobile .req .reqbody {height:auto;max-height:none;flex:1;min-height:175px}
+.debugPane.mobile.responseOnly .req,.debugPane.mobile:not(.responseOnly,.expanded) .res {display:none}
+.mobileReturn {padding:6px var(--pad);gap:8px;border-bottom:1px solid var(--line)}
+.mobileReturn .btn {min-height:40px}
+.debugPane.mobile .res {overflow:auto}
+.debugPane.mobile .resbody {flex:1;min-height:260px}
+.debugPane.mobile .responseView {flex:1;min-height:215px}
+.debugPane.mobile .codebox {max-height:none}
+.debugPane.mobile .reshead > .row {gap:4px 8px}
+.debugPane.mobile .reshead .tools {margin-left:0}
+.debugPane.mobile .reshead .tools > button {min-height:36px;min-width:36px}
+.debugPane.mobile .responseView :deep(.jsonBar) {gap:4px 12px}
+.debugPane.mobile .responseView :deep(.jsonBar .link) {min-height:36px}
+.debugPane.mobile .responseView :deep(.jsonBar input) {height:34px}
+.debugPane.mobile .responseView :deep(.jsonPath) {min-width:96px;flex:1 1 156px}
+.debugPane.mobile .responseView :deep(.jsonFilter) {width:120px}
+.debugPane.mobile .req .title > .row:last-child {justify-content:space-between}
+.debugPane.mobile .req .title h1 {min-width:0}
 </style>

@@ -27,6 +27,11 @@ test('登录、分享、主题和应用图标使用当前构建的品牌', async
   await expect(logo).toHaveCount(config ? 1 + Number(existsSync('branding.local/logo-lockup-light.svg')) : 0)
   if (config) await expect(logo.first()).toHaveJSProperty('complete', true)
 
+  // 登录页标语：品牌配置优先，默认保持开源文案
+  await expect(page.locator('.intro > p').first()).toHaveText(
+    config ? config.slogan ?? '欢迎使用' + name : '让 API 协作更简单',
+  )
+
   if (config?.theme?.primary) {
     // 语义变量 --solid 在浅色 / 深色主题下分别回退到品牌声明的两个主色实底
     const declared = (key: string) =>

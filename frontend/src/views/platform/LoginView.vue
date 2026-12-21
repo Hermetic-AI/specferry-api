@@ -197,6 +197,8 @@ async function onLogout(): Promise<void> {
 
 <template>
   <article class="loginPage" :class="{ registering, scene: hasScene }" :style="sceneStyle">
+    <!-- 品牌构建（未提供背景图时）：大号半透明标志水印 + 版权页脚，参照企业门户样式 -->
+    <img v-if="brand.custom && !brand.scene" class="watermark" :src="brand.logoLight" alt="" />
     <header class="loginHeader">
       <div class="identity"><AppLogo lockup />{{ brand.name }}</div>
       <button v-if="isDesktop && !platform.isOnline" class="back" @click="enterWorkbench">
@@ -208,7 +210,9 @@ async function onLogout(): Promise<void> {
     </header>
 
     <div class="intro">
-      <p>让 <span>API</span> 协作更简单</p>
+      <p v-if="brand.custom" class="slogan">{{ brand.slogan ?? '欢迎使用' + brand.name }}</p>
+      <p v-else>让 <span>API</span> 协作更简单</p>
+      <p v-if="brand.custom && brand.sloganNote" class="note">{{ brand.sloganNote }}</p>
       <ul>
         <li><AppIcon name="braces" :size="19" />接口设计</li>
         <li><AppIcon name="terminal" :size="19" />在线调试</li>
@@ -383,6 +387,7 @@ async function onLogout(): Promise<void> {
         </footer>
       </template>
     </section>
+    <footer v-if="brand.custom && brand.copyright" class="copyright">{{ brand.copyright }}</footer>
   </article>
 </template>
 
@@ -413,7 +418,27 @@ async function onLogout(): Promise<void> {
   background-blend-mode: multiply;
 }
 .loginPage:not(.scene) {
-  background: linear-gradient(160deg, var(--light), var(--bg) 72%);
+  /* 品牌主色的柔和光斑渐变，替代默认照片场景 */
+  background:
+    radial-gradient(46% 60% at 82% 12%, color-mix(in srgb, var(--solid) 13%, transparent), transparent 72%),
+    radial-gradient(56% 52% at 8% 92%, color-mix(in srgb, var(--brand-mark, var(--accent)) 8%, transparent), transparent 70%),
+    linear-gradient(168deg, color-mix(in srgb, var(--solid) 10%, var(--bg)), var(--bg) 56%, color-mix(in srgb, var(--solid) 7%, var(--bg)));
+}
+.watermark {
+  position: absolute;
+  left: 4%;
+  bottom: -6%;
+  width: min(44vw, 600px);
+  opacity: .07;
+  pointer-events: none;
+  user-select: none;
+}
+.copyright {
+  position: absolute;
+  inset: auto 0 12px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--muted);
 }
 .loginHeader {
   position: absolute;
@@ -461,6 +486,19 @@ async function onLogout(): Promise<void> {
 }
 .intro span, .intro .ic {
   color: var(--brand-mark, var(--accent));
+}
+/* 品牌标语：比默认字号收敛一档，副标题用宽字距的企业门户样式 */
+.intro p.slogan {
+  font-size: clamp(26px, 2.6vw, 46px);
+  letter-spacing: -.01em;
+}
+.intro p.note {
+  margin-top: clamp(10px, 1.6vh, 18px);
+  font-size: clamp(13px, 1.05vw, 18px);
+  font-weight: 500;
+  letter-spacing: .32em;
+  text-indent: .32em;
+  color: var(--muted);
 }
 .intro ul, .intro li {
   display: flex;
@@ -664,6 +702,9 @@ button {
     padding: 120px 20px 48px;
   }
   .intro {
+    display: none;
+  }
+  .watermark {
     display: none;
   }
   .loginCard {

@@ -6,6 +6,9 @@ const file = path.join(dir, 'brand.json')
 const LABEL = /^[\p{L}\p{N}][\p{L}\p{N} ._-]{0,39}$/u
 const COLOR = /^#[0-9a-f]{6}$/i
 const MIME = { svg: 'svg+xml', png: 'png', webp: 'webp', jpg: 'jpeg', jpeg: 'jpeg' }
+// 展示文案：单行、无控制字符与尖括号（渲染走 Vue 文本节点，不解析 HTML）
+const TEXT = (value) =>
+  typeof value === 'string' && value.length <= 60 && !/[<>]/.test(value) && !/\p{Cc}/u.test(value)
 let brand = null
 
 // hex -> [h(0-360), s(0-1), l(0-1)]
@@ -65,7 +68,7 @@ function palette(primary, accent) {
 }
 
 if (fs.existsSync(dir)) {
-  const { name, fullName, appId, theme } = JSON.parse(fs.readFileSync(file, 'utf8'))
+  const { name, fullName, appId, theme, slogan, sloganNote, copyright } = JSON.parse(fs.readFileSync(file, 'utf8'))
   if (typeof name !== 'string' || typeof appId !== 'string' ||
       !LABEL.test(name ?? '') ||
       !/^[a-z][a-z0-9-]*(\.[a-z][a-z0-9-]*)+$/i.test(appId ?? '')) {
@@ -73,8 +76,11 @@ if (fs.existsSync(dir)) {
   }
   if ((fullName !== undefined && !LABEL.test(fullName)) ||
       (theme !== undefined && !COLOR.test(theme?.primary ?? '')) ||
-      (theme?.accent !== undefined && !COLOR.test(theme.accent))) {
-    throw new Error('Invalid branding.local/brand.json fullName or theme color')
+      (theme?.accent !== undefined && !COLOR.test(theme.accent)) ||
+      (slogan !== undefined && !TEXT(slogan)) ||
+      (sloganNote !== undefined && !TEXT(sloganNote)) ||
+      (copyright !== undefined && !TEXT(copyright))) {
+    throw new Error('Invalid branding.local/brand.json fullName, slogan or theme color')
   }
   // Each image slot takes the first matching file and is inlined as a data URL.
   const image = (slot) => {
@@ -94,6 +100,9 @@ if (fs.existsSync(dir)) {
     renderer: {
       name,
       fullName,
+      slogan,
+      sloganNote,
+      copyright,
       logo,
       logoLight: image('logo-light') || logo,
       lockup,

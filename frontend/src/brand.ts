@@ -2,6 +2,9 @@
 interface BrandConfig {
   name: string
   fullName?: string
+  slogan?: string
+  sloganNote?: string
+  copyright?: string
   logo: string
   logoLight: string
   lockup?: string
@@ -29,6 +32,10 @@ export const brand = {
   /** 「标志 + 文字」组合标及其浅色版本 */
   lockup: custom?.lockup,
   lockupLight: custom?.lockupLight,
+  /** 登录页标语、副标题与页脚版权（仅品牌构建生效） */
+  slogan: custom?.slogan,
+  sloganNote: custom?.sloganNote,
+  copyright: custom?.copyright,
   /** 登录页背景图 */
   scene: custom?.scene,
   about: custom ? (custom.fullName ? short + ' · ' + custom.fullName : short) : 'SpecFerry · 契舟',

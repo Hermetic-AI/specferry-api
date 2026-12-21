@@ -25,12 +25,15 @@ function load(files = {}, dir = mkdtempSync(join(tmpdir(), 'sf-brand-'))) {
   }
 }
 
-test('完整配置：全名、主色推导出的明暗主题、标志变体和登录背景', () => {
+test('完整配置：全名、标语、主色推导出的明暗主题、标志变体和登录背景', () => {
   const brand = load({
     ...assets,
     'brand.json': JSON.stringify({
       ...base,
       fullName: '示例接口平台',
+      slogan: '欢迎使用示例接口平台',
+      sloganNote: '一站式接口管理平台',
+      copyright: '示例科技有限公司',
       theme: { primary: '#18316d', accent: '#e7211a' },
     }),
     'logo-light.svg': '<svg light/>',
@@ -43,6 +46,9 @@ test('完整配置：全名、主色推导出的明暗主题、标志变体和�
   assert.deepEqual(brand.renderer, {
     name: 'Example',
     fullName: '示例接口平台',
+    slogan: '欢迎使用示例接口平台',
+    sloganNote: '一站式接口管理平台',
+    copyright: '示例科技有限公司',
     logo: 'data:image/svg+xml;base64,' + base64(svg),
     logoLight: 'data:image/svg+xml;base64,' + base64('<svg light/>'),
     lockup: 'data:image/svg+xml;base64,' + base64('<svg lockup/>'),
@@ -77,7 +83,7 @@ test('过浅的主色会被压暗，保证主色实底上的白字可读', () =>
   assert.equal(renderer.theme['--brand-dark-solid'], '#0086d6')
 })
 
-test('非法的全名、主题色或缺少标志时直接报错', () => {
+test('非法的全名、主题色、标语或缺少标志时直接报错', () => {
   const json = (extra) => JSON.stringify({ ...base, ...extra })
   assert.throws(() => load({ ...assets, 'brand.json': json({ fullName: '<script>' }) }), /Invalid branding\.local\/brand\.json/)
   assert.throws(() => load({ ...assets, 'brand.json': json({ theme: { primary: 'blue' } }) }), /Invalid branding\.local\/brand\.json/)
@@ -85,6 +91,9 @@ test('非法的全名、主题色或缺少标志时直接报错', () => {
     () => load({ ...assets, 'brand.json': json({ theme: { primary: '#18316d', accent: '#fff' } }) }),
     /Invalid branding\.local\/brand\.json/,
   )
+  assert.throws(() => load({ ...assets, 'brand.json': json({ slogan: 123 }) }), /Invalid branding\.local\/brand\.json/)
+  assert.throws(() => load({ ...assets, 'brand.json': json({ sloganNote: '<img>' }) }), /Invalid branding\.local\/brand\.json/)
+  assert.throws(() => load({ ...assets, 'brand.json': json({ copyright: 'x'.repeat(61) }) }), /Invalid branding\.local\/brand\.json/)
   assert.throws(() => load({ 'icon.ico': 'ico', 'brand.json': json({}) }), /Missing branding\.local\/logo\.svg/)
 })
 

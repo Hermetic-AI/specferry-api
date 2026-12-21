@@ -42,7 +42,7 @@ async function loginPage(page: Page) {
     return route.fulfill({ json: [] })
   })
   await page.goto('/login')
-  await expect(page.getByText('服务已连接 · 未登录')).toBeVisible()
+  await expect(page.getByRole('heading', { name: '平台登录' })).toBeVisible()
   return state
 }
 
@@ -55,7 +55,7 @@ test('网页未登录或断线不能通过旧网址和偏好打开本地工作�
   await page.keyboard.press('Control+k')
   await expect(page.locator('#tree, .projectTrigger, [role=dialog]')).toHaveCount(0)
   await page.reload()
-  await expect(page.getByText('服务连接失败')).toBeVisible()
+  await expect(page.getByRole('heading', { name: '平台登录' })).toBeVisible()
 })
 
 test('网页登录回原页面，退出登录后浏览器返回仍须登录', async ({ page }) => {
@@ -109,24 +109,6 @@ test('桌面端未登录使用本地，登录和恢复会话使用在线，退�
   await expect(page.locator('#tree')).toContainText('获取订单详情')
 })
 
-test('检查连接有明确结果，断线时清除旧版本信息，恢复后仍未登录', async ({ page }) => {
-  const state = await loginPage(page)
-  const details = page.getByRole('button', { name: '服务已连接 · 未登录' })
-  await expect(page.getByText(/服务端 test/)).toBeHidden()
-  await details.click()
-  await expect(page.getByText(/服务端 test/)).toBeVisible()
-  const check = page.getByRole('button', { name: '检查连接' })
-  state.service = false
-  await check.click()
-  await expect(page.getByText('服务连接失败')).toBeVisible()
-  await expect(page.getByText(/服务端 test/)).toHaveCount(0)
-  state.service = true
-  await check.click()
-  await expect(page.getByText(/检查通过.*ms/)).toBeVisible()
-  await expect(page.getByText('服务已连接 · 未登录')).toBeVisible()
-  expect(state.submitted).toBe(0)
-})
-
 test('窄屏可切换登录与注册，密码可见状态独立且提交后隐藏', async ({ page }) => {
   await page.setViewportSize({ width: 375, height: 812 })
   const state = await loginPage(page)
@@ -167,7 +149,7 @@ test('自动填充后提交、会话恢复和退出', async ({ page }) => {
   await page.goto('/login')
   await expect(page.getByText('当前已登录')).toBeVisible()
   await page.getByRole('button', { name: '退出登录' }).click()
-  await expect(page.getByText('服务已连接 · 未登录')).toBeVisible()
+  await expect(page.getByRole('heading', { name: '平台登录' })).toBeVisible()
 })
 
 test('区分登录拒绝与登录后会话丢失，失败保留表单并允许重试', async ({ page }) => {

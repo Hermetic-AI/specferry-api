@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { brand } from '@/brand'
 import { computed, onMounted, ref, watch } from 'vue'
-import { getApiBase, isApiError } from '@/api/http'
+import { isApiError } from '@/api/http'
 import { platformApi } from '@/api/platform'
 import { useRouter } from 'vue-router'
 import { isDesktopRuntime } from '@/desktop'
@@ -30,24 +30,15 @@ const visible = ref({ password: false, confirm: false })
 const passwordFields = computed(() =>
   registering.value ? (['password', 'confirm'] as const) : (['password'] as const),
 )
-const showDetails = ref(false)
-const checkResult = ref('')
-const checking = computed(() => platform.checkingServer || !platform.authChecked)
 const loggingIn = ref(false)
 const error = ref<PlatformErrorInfo | null>(null)
 
-const webInstance = new URL(getApiBase(), window.location.href)
-const apiAddress = webInstance.origin + webInstance.pathname
-const isDevProxy = import.meta.env.DEV && webInstance.pathname === '/dev-api'
 const desktopBase = ref(platform.desktopPlatform.baseUrl || '')
 const configuringDesktop = ref(false)
 const desktopConfigError = ref('')
 const testingDesktop = ref(false)
 const desktopTest = ref<DesktopPlatformTestResult | null>(null)
 
-const desktopReady = computed(
-  () => platform.desktopPlatform.available && platform.desktopPlatform.configured,
-)
 const loginBlockedDesktop = computed(() => isDesktop && !platform.loginAvailable)
 // 品牌构建不展示默认的纸船场景：有品牌背景图时使用它，否则退回主题色渐变
 const hasScene = computed(() => !brand.custom || !!brand.scene)
@@ -60,25 +51,6 @@ function switchMode(): void {
   username.value = ''
   error.value = null
   visible.value = { password: false, confirm: false }
-}
-
-const connectionText = computed(() => {
-  if (checking.value) return '正在检查服务…'
-  if (platform.serverStatus === 'down') return '服务连接失败'
-  if (platform.serverStatus !== 'ok') return '尚未确认服务状态'
-  const session = platform.sessionExpired ? '会话已过期' : platform.isOnline ? '已登录' : '未登录'
-  return '服务已连接 · ' + session
-})
-
-async function onCheck(): Promise<void> {
-  if (checking.value || loggingIn.value) return
-  checkResult.value = ''
-  const started = performance.now()
-  const ok = await platform.refreshMeta()
-  const time = new Date().toLocaleTimeString('zh-CN', { hour12: false })
-  checkResult.value = ok
-    ? `检查通过 · ${time} · ${Math.round(performance.now() - started)} ms`
-    : `检查失败 · ${time}`
 }
 
 watch(
@@ -139,7 +111,6 @@ async function onLogin(event: SubmitEvent): Promise<void> {
   if (loggingIn.value || platform.checkingServer) return
   visible.value = { password: false, confirm: false }
   error.value = null
-  checkResult.value = ''
   // 使用提交时的实际表单值，兼容浏览器／密码管理器自动填充。
   const form = event.currentTarget as HTMLFormElement
   const data = new FormData(form)
@@ -350,41 +321,6 @@ async function onLogout(): Promise<void> {
             </button>
           </p>
         </template>
-
-        <footer class="connection">
-          <div class="connectionRow">
-            <button
-              :aria-expanded="showDetails"
-              aria-controls="service-details"
-              :aria-label="connectionText + '，服务连接详情'"
-              title="服务连接详情"
-              @click="showDetails = !showDetails"
-            >
-              <span class="dot" :class="checking ? '' : platform.serverStatus"></span>
-              <span aria-live="polite">{{ connectionText }}</span>
-              <AppIcon :class="{ expanded: showDetails }" name="chevron-down" :size="14" />
-            </button>
-            <button :disabled="checking || loggingIn" @click="onCheck">
-              <AppIcon name="refresh-cw" :size="14" />{{ checking ? '检查中…' : '检查连接' }}
-            </button>
-          </div>
-          <p v-if="platform.serverStatus === 'down'" class="notice" role="alert">
-            {{ platform.serverError || '无法连接服务端，请检查服务地址。' }}
-          </p>
-          <p v-if="checkResult" role="status">{{ checkResult }}</p>
-          <div v-show="showDetails" id="service-details">
-            <p v-if="platform.meta && platform.serverStatus !== 'down'">
-              {{ brand.serverName(platform.meta.name) }} · 服务端 {{ platform.meta.version }} · API {{ platform.meta.apiVersion }}
-            </p>
-            <p v-if="!isDesktop">
-              {{ isDevProxy ? '开发代理' : '服务地址' }} · <code>{{ apiAddress }}</code>
-            </p>
-            <p v-else-if="desktopReady">
-              团队服务 · <code>{{ platform.desktopPlatform.baseUrl }}</code>
-              （可在「项目设置 → 桌面端平台连接」切换或检测）
-            </p>
-          </div>
-        </footer>
       </template>
     </section>
     <footer v-if="brand.custom && brand.copyright" class="copyright">{{ brand.copyright }}</footer>
@@ -629,42 +565,6 @@ button {
   text-decoration: underline;
   text-underline-offset: 4px;
 }
-.connection {
-  margin-top: 26px;
-  padding-top: 16px;
-  border-top: 1px solid var(--line);
-  color: var(--muted);
-  font-size: 13px;
-}
-.connectionRow {
-  display: flex;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-.connectionRow button {
-  min-height: 32px;
-}
-.dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--faint);
-  margin: 3px;
-}
-.dot.ok {
-  background: #13ae7b;
-  box-shadow: 0 0 0 3px #13ae7b1a;
-}
-.dot.down {
-  background: var(--red);
-}
-.expanded {
-  transform: rotate(180deg);
-}
-.connection > p, #service-details {
-  margin-top: 8px;
-}
 .notice {
   margin: 0;
   line-height: 1.7;
@@ -688,10 +588,6 @@ button {
   .registering form {
     margin-top: 20px;
     gap: 16px;
-  }
-  .registering .connection {
-    margin-top: 16px;
-    padding-top: 12px;
   }
 }
 @media (max-width: 960px) {
@@ -732,7 +628,7 @@ button {
     width: 32px;
     height: 32px;
   }
-  .back, .connection {
+  .back {
     font-size: 12px;
   }
   .loginCard {
@@ -748,10 +644,6 @@ button {
   }
   .inputBox .field {
     font-size: 16px;
-  }
-  .connection {
-    margin-top: 20px;
-    padding-top: 12px;
   }
 }
 @media (max-width: 960px) and (min-height: 740px) and (max-aspect-ratio: 3/4) {

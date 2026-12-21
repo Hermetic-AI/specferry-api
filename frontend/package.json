@@ -26,6 +26,7 @@
     "lint:eslint:fix": "eslint . --fix --cache",
     "lint:ci": "run-s lint:oxlint lint:eslint",
     "format": "prettier --write --experimental-cli src/",
+    "brand:icon": "electron scripts/brand-icon.mjs",
     "pack:smoke": "pnpm build-only && electron-builder --config electron-builder.cjs --win --dir --publish never -c.win.signAndEditExecutable=false -c.electronDist=node_modules/electron/dist && pnpm smoke:packaged",
     "smoke:packaged": "node scripts/smoke-packaged.mjs",
     "smoke:desktop": "node scripts/smoke-desktop.mjs",

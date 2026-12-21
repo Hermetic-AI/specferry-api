@@ -28,7 +28,7 @@ const nav = computed(() => session.pagesForRole().filter((d) => topSections.incl
         :aria-label="brand.name + ' 工作台'"
         @click="run('go:api')"
       >
-        <AppLogo />
+        <AppLogo tone="dark" />
       </button>
       <button
         v-for="n in nav"

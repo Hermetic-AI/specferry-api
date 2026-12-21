@@ -49,6 +49,11 @@ const desktopReady = computed(
   () => platform.desktopPlatform.available && platform.desktopPlatform.configured,
 )
 const loginBlockedDesktop = computed(() => isDesktop && !platform.loginAvailable)
+// 品牌构建不展示默认的纸船场景：有品牌背景图时使用它，否则退回主题色渐变
+const hasScene = computed(() => !brand.custom || !!brand.scene)
+const sceneStyle = computed(() =>
+  brand.custom ? { '--scene': brand.scene ? `url("${brand.scene}")` : 'none' } : undefined,
+)
 
 function switchMode(): void {
   registering.value = !registering.value
@@ -191,9 +196,9 @@ async function onLogout(): Promise<void> {
 </script>
 
 <template>
-  <article class="loginPage" :class="{ registering }">
+  <article class="loginPage" :class="{ registering, scene: hasScene }" :style="sceneStyle">
     <header class="loginHeader">
-      <div class="identity"><AppLogo />{{ brand.name }}</div>
+      <div class="identity"><AppLogo lockup />{{ brand.name }}</div>
       <button v-if="isDesktop && !platform.isOnline" class="back" @click="enterWorkbench">
         <AppIcon name="chevron-left" :size="16" />返回本地工作台
       </button>
@@ -403,9 +408,12 @@ async function onLogout(): Promise<void> {
   z-index: -1;
   background: var(--scene) 28% 42% / cover no-repeat;
 }
-:global(body.dark .loginPage::before) {
+:global(body.dark .loginPage.scene::before) {
   background-color: #355887;
   background-blend-mode: multiply;
+}
+.loginPage:not(.scene) {
+  background: linear-gradient(160deg, var(--light), var(--bg) 72%);
 }
 .loginHeader {
   position: absolute;
@@ -452,7 +460,7 @@ async function onLogout(): Promise<void> {
   font-weight: 700;
 }
 .intro span, .intro .ic {
-  color: var(--accent);
+  color: var(--brand-mark, var(--accent));
 }
 .intro ul, .intro li {
   display: flex;

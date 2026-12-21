@@ -2974,7 +2974,7 @@ function buildMenu() {
     {
       label: '帮助(&H)',
       submenu: [
-        { label: '关于 ' + (brand?.name ?? 'SpecFerry'), click: () => emitMenu('about') },
+        { label: '关于 ' + (brand ? brand.renderer.fullName ?? brand.name : 'SpecFerry'), click: () => emitMenu('about') },
         {
           label: '项目主页',
           visible: !brand,
@@ -3063,7 +3063,7 @@ function createWindow() {
     y: state.y,
     minWidth: 1024,
     minHeight: 640,
-    title: brand?.name ?? 'SpecFerry · 契舟',
+    title: brand ? brand.renderer.fullName ?? brand.name : 'SpecFerry · 契舟',
     ...(brand && { icon: brand.icon }),
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),

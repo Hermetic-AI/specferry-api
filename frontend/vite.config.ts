@@ -9,7 +9,10 @@ import vue from '@vitejs/plugin-vue'
 import vueDevTools from 'vite-plugin-vue-devtools'
 
 const localBrand = createRequire(import.meta.url)('./electron/brand.cjs') as
-  | { name: string; logo: string }
+  | {
+      name: string
+      renderer: { name: string; fullName?: string; logo: string; theme?: Record<string, string> }
+    }
   | null
 
 function branding(): Plugin {
@@ -19,9 +22,10 @@ function branding(): Plugin {
       order: 'pre',
       handler(html) {
         if (!localBrand) return html
+        const { renderer } = localBrand
         return html
-          .replace('契舟 SpecFerry · 工作台', localBrand.name + ' · 工作台')
-          .replace('/favicon.ico', localBrand.logo)
+          .replace('契舟 SpecFerry · 工作台', (renderer.fullName ?? renderer.name) + ' · 工作台')
+          .replace('/favicon.ico', renderer.logo)
       },
     },
   }
@@ -187,9 +191,7 @@ export default defineConfig(({ mode }) => ({
   // 绝对路径 /assets/... 在这两类场景下都会 404，故统一用 ./ 相对引用。
   base: './',
   define: {
-    'import.meta.env.VITE_PRODUCT_BRAND': JSON.stringify(
-      localBrand ? { name: localBrand.name, logo: localBrand.logo } : null,
-    ),
+    'import.meta.env.VITE_PRODUCT_BRAND': JSON.stringify(localBrand?.renderer ?? null),
   },
   plugins: [
     branding(),

@@ -7,7 +7,7 @@ module.exports = brand ? {
   appId: brand.appId,
   productName: brand.name,
   extraMetadata: { productName: brand.name },
-  files: [...base.files, 'branding.local/{brand.json,logo.svg,icon.ico}'],
+  files: [...base.files, 'branding.local/**/*'],
   win: { ...base.win, icon: brand.icon, artifactName },
   nsis: { ...base.nsis, shortcutName: brand.name, artifactName },
 } : base

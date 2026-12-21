@@ -2,10 +2,10 @@ import { expect, test } from '@playwright/test'
 import { existsSync, readFileSync } from 'node:fs'
 
 const file = 'branding.local/brand.json'
-const custom = existsSync(file)
-const name: string = custom ? JSON.parse(readFileSync(file, 'utf8')).name : 'SpecFerry'
+const config = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : undefined
+const name: string = config?.fullName ?? config?.name ?? 'SpecFerry'
 
-test('登录、分享和应用图标使用当前构建的品牌', async ({ page }) => {
+test('登录、分享、主题和应用图标使用当前构建的品牌', async ({ page }) => {
   await page.route('**/v1/**', (route) =>
     route.request().url().endsWith('/meta')
       ? route.fulfill({ json: { name: 'SpecFerry', version: '1', apiVersion: 'v1' } })
@@ -13,14 +13,31 @@ test('登录、分享和应用图标使用当前构建的品牌', async ({ page 
   )
   await page.goto('/login')
   await expect(page.locator('.loginShell .identity')).toHaveText(name)
-  await expect(page).toHaveTitle((custom ? name : '契舟 SpecFerry') + ' · 工作台')
+  await expect(page).toHaveTitle((config ? name : '契舟 SpecFerry') + ' · 工作台')
   await expect(page.locator('link[rel=icon]')).toHaveAttribute(
     'href',
-    custom ? /^data:image\/svg\+xml;base64,/ : /favicon\.ico$/,
+    config ? /^data:image\/(svg\+xml|png);base64,/ : /favicon\.ico$/,
   )
+  // 标志可能有浅色 / 深色两张，任意时刻只显示当前主题的一张
   const logo = page.locator('.loginHeader img.customLogo')
-  await expect(logo).toHaveCount(custom ? 1 : 0)
-  if (custom) await expect(logo).toHaveJSProperty('complete', true)
+  await expect(page.locator('.loginHeader img.customLogo:visible')).toHaveCount(config ? 1 : 0)
+  await expect(logo).toHaveCount(config ? 1 + Number(existsSync('branding.local/logo-lockup-light.svg')) : 0)
+  if (config) await expect(logo.first()).toHaveJSProperty('complete', true)
+
+  if (config?.theme?.primary) {
+    // 语义变量 --solid 在浅色 / 深色主题下分别回退到品牌声明的两个主色实底
+    const declared = (key: string) =>
+      page.evaluate((key) => document.documentElement.style.getPropertyValue(key).trim(), key)
+    const resolved = (dark: boolean) =>
+      page.evaluate((dark) => {
+        document.body.classList.toggle('dark', dark)
+        const value = getComputedStyle(document.body).getPropertyValue('--solid').trim()
+        document.body.classList.toggle('dark', !dark)
+        return value
+      }, dark)
+    expect(await resolved(false)).toBe(await declared('--brand-solid'))
+    expect(await resolved(true)).toBe(await declared('--brand-dark-solid'))
+  }
 
   await page.goto('/share#invalid')
   await expect(page.locator('.publicReader header strong')).toHaveText(name)

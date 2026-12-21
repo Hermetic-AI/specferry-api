@@ -28,12 +28,29 @@ pnpm dev
 
 ## 可选的本地品牌
 
-默认使用 SpecFerry。要自定义显示名称和图片，可在 frontend/branding.local/ 放置以下三个文件，随后重启开发服务器或重新构建。
+默认使用 SpecFerry。品牌配置与源码分离：前端只读取 frontend/branding.local/（已被 Git 忽略），换一份目录就得到另一套外观，数据格式与 API 保持通用。修改后重启开发服务器或重新构建。
 
-- brand.json 包含显示名和唯一的桌面应用 ID，例如 `{"name":"Example","appId":"org.example.workbench"}`。
-- logo.svg 是正方形标志，用于导航栏和网页图标。
-- icon.ico 是包含 256 像素版本的 Windows 图标。
+brand.json 的字段：
 
-该目录被 Git 忽略。使用独立品牌分支时，在仓库根目录执行 `git restore --source=origin/branding --worktree -- frontend/branding.local` 可将已获取的品牌文件放入本地构建目录。此操作会覆盖目录下的同名文件。切勿在此存放密钥。品牌仅涉及产品展示和桌面打包，数据格式与 API 保持通用。
+- `name`（必填）：产品短名，用作桌面应用名、安装包文件名和关于对话框，例如 `Example`。
+- `appId`（必填）：桌面应用唯一标识，例如 `org.example.workbench`。
+- `fullName`：界面显示用的全名，出现在窗口标题、导航栏、登录页和分享页；未设置时显示 `name`。
+- `theme.primary`：主色（`#RRGGBB`），用于主按钮、激活态、链接和左侧活动栏，并自动推导浅色底和深色主题的配色；过浅的主色会被压暗以保证白字可读。
+- `theme.accent`：点缀色（`#RRGGBB`），用于活动栏指示条和登录页强调字。
+
+例如 `{"name":"Example","fullName":"示例接口平台","appId":"org.example.workbench","theme":{"primary":"#0f766e"}}`。
+
+同目录下的图片，除 `logo.svg` 和 `icon.ico` 外均可省略：
+
+- `logo.svg`：方形标志，用于导航栏和网页图标。
+- `logo-light.svg`：深色背景上的标志，用于活动栏和深色主题；缺省时复用 `logo.svg`。
+- `logo-lockup.svg`：「标志 + 文字」组合标，用于登录页；缺省时登录页显示方形标志。
+- `logo-lockup-light.svg`：深色主题下的组合标；缺省时复用 `logo-lockup.svg`。
+- `login.webp`：登录页背景图；缺省时不显示默认场景，改为主题色渐变。
+- `icon.ico`：包含 256 像素版本的 Windows 图标。只有矢量标志时，在 frontend 下执行 `pnpm brand:icon` 由 `logo.svg` 生成。
+
+标志类图片接受 `.svg` 或 `.png`，登录背景图另接受 `.webp` 和 `.jpg`。
+
+该目录被 Git 忽略。使用独立品牌分支时，在仓库根目录执行 `git restore --source=origin/branding --worktree -- frontend/branding.local` 可将已获取的品牌文件放入本地构建目录。此操作会覆盖目录下的同名文件。切勿在此存放密钥。
 
 本地默认开发和预览端口分别为 5173 和 4173。加载自定义品牌后使用 5273 和 4273，以便两个版本同时运行。

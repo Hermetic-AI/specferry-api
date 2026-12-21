@@ -7,6 +7,8 @@
 //       组件里禁止出现裸色值（例外：#rail 深色栏、snippet 深色卡等原型内建反色区）。
 // 字体：原型内嵌 Inter/Jet base64 @font-face 已丢弃（数千行 data URL），
 //       声明保留 'Inter'/'Jet' 字族名，缺失时按栈 fallback 到系统字体。
+// 品牌主题：主色四变量回退引用 --brand-*（branding.local/brand.json 的 theme.primary
+//           推导，见 electron/brand.cjs）；未配置品牌时即为下面的原型原值。
 // ==========================================================================
 
 // ---------- 字体栈（供组件 @ 引用；全局 font 简写在 base.less 按原型原值输出） ----------
@@ -36,16 +38,16 @@
   --faint: #8994ab; // 占位 / 最弱文字
   --line: #e4e8f1; // 常规分隔线
   --edge: #d7ddea; // 控件描边
-  --accent: #3058d9; // 强调 / 链接 / 激活文字
-  --solid: #345eef; // 主色实底（主按钮 / 激活态）
-  --light: #e7edff; // 强调色浅底（徽章 / 激活行）
+  --accent: var(--brand-accent, #3058d9); // 强调 / 链接 / 激活文字
+  --solid: var(--brand-solid, #345eef); // 主色实底（主按钮 / 激活态）
+  --light: var(--brand-light, #e7edff); // 强调色浅底（徽章 / 激活行）
   --blue: #1c6ea5; // 语义：PUT / WS
   --string: #7542b7; // 语法：字符串
   --num: #b15115; // 语法：数字
   --orange: #b66309; // 语义：POST / 警示计数
   --red: #d53754; // 语义：DELETE / 错误 / prod
   --purple: #8341c6; // 语义：SSE / PATCH / MCP
-  --rail: #151e38; // 深色活动栏底（恒暗，不随主题反转）
+  --rail: var(--brand-rail, #151e38); // 深色活动栏底（恒暗，不随主题反转）
   --r: 8px; // 通用圆角
   --bar: 70px; // 左侧活动栏宽
   --tree: clamp(244px, 19vw, 308px); // API 树侧栏宽
@@ -59,7 +61,7 @@
 // ==========================================================================
 body.dark {
   color-scheme: dark;
-  --solid: #4165e5;
+  --solid: var(--brand-dark-solid, #4165e5);
   --bg: #181e2e;
   --soft: #121827;
   --hover: #263048;
@@ -69,15 +71,15 @@ body.dark {
   --faint: #8e9cb8;
   --line: #2c364d;
   --edge: #3a4865;
-  --accent: #95b2ff;
-  --light: #243966;
+  --accent: var(--brand-dark-accent, #95b2ff);
+  --light: var(--brand-dark-light, #243966);
   --blue: #77c8ff;
   --string: #c5a2ff;
   --num: #ffb078;
   --orange: #ffb553;
   --red: #ff7c8c;
   --purple: #c39afd;
-  --rail: #0d1221;
+  --rail: var(--brand-dark-rail, #0d1221);
 }
 
 // 响应式变量覆盖（原型 @media 内 :root 调整 --tree/--bar/--pad）在 base/components/pages 对应断点处 1:1 保留。

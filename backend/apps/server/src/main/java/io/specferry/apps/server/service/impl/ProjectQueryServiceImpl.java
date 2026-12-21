@@ -100,7 +100,7 @@ public class ProjectQueryServiceImpl implements ProjectQueryService {
      */
     private static final String SELECT_ACTIVE_WORKSPACES =
             "SELECT w.id, w.slug, COALESCE(w.display_name,w.slug) AS display_name, "
-                    + WorkspaceRoles.IS_ADMIN + " AS manager FROM workspace w"
+                    + WorkspaceRoles.MANAGE_ANY + " AS manager FROM workspace w"
                     + " JOIN workspace_member wm ON wm.workspace_id = w.id"
                     + " AND wm.user_id = ? AND wm.state = 'ACTIVE'"
                     + " WHERE w.state = 'ACTIVE'"

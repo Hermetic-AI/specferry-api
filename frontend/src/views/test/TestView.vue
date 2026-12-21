@@ -1,60 +1,49 @@
 <script setup lang="ts">
-import {debugScope,type DebugRange,issue,resolveInputs,normalizeBindings,type Input} from '@/utils/flow'
+import {normalizeBindings} from '@/utils/flow'
 import {defineAsyncComponent} from 'vue'
 const ScenarioCanvas=defineAsyncComponent(()=>import('./ScenarioCanvas.vue'))
-import {traceFields,type FlowTrace} from './flowTrace'
-import type { StepFeedback } from './scenarioLayout'
 import WorkbenchDialog from '@/components/layout/WorkbenchDialog.vue'
 
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import {
-  apiVersionOf,
-  createExecContext,
   useApis,
   useOnlineApis,
 } from '@/stores/apis'
 import { useDataSource } from '@/stores/dataSource'
-import { requestPrivacy } from '@/vars/requestPrivacy'
-import { planUnits, identityOf, targetOrigin, wireMethod, writes, type PlanStep, type RunUnit, type Retry } from './runPlan'
+import { wireMethod, writes, type PlanStep } from './runPlan'
+import { useCollectionRunner, MODE_LABEL, OUTCOME_LABEL, protocolIssues as protocolIssuesOf, kindOfMethod } from './useCollectionRunner'
+import { exportRunCsv, exportRunHtml, exportRunJson, exportRunJunit, rowDataTagOf } from '@/utils/runExport'
+import { createTestSets, isSuite, newTestSetId, testSetExportPayload, type TestPriority, type TestSet } from '@/stores/testSets'
+import { createTestData, datasetRowsFor, newTestDataId, type TestDataset } from '@/stores/testData'
+import { appendRunHistory } from '@/stores/runHistory'
+import RunHistoryView from './RunHistoryView.vue'
+import TestDataEditor from './TestDataEditor.vue'
+import CookieManager from './CookieManager.vue'
+import { readChecks } from '@/utils/endpointChecks'
 import { useProject } from '@/stores/project'
 import { useSession } from '@/stores/session'
 import { useUi } from '@/stores/ui'
 import { scenarioScope, useActiveScenarios } from '@/stores/scenarios'
-import { execModeSupport, resolveExecutor } from '@/exec'
-import type { ExecKind, ExecMode, ExecutorKind } from '@/exec/types'
-import { protoOf, type HttpMethod } from '@/mocks/apis'
+import { execModeSupport } from '@/exec'
+import type { ExecMode } from '@/exec/types'
 import AppIcon from '@/components/icons/AppIcon.vue'
 import STable from '@/components/data/STable.vue'
 import { methodLabel } from '@/mocks/project'
-import RunConfirmDialog from '@/components/domain/RunConfirmDialog.vue'
 import JsonViewer from '@/components/domain/JsonViewer.vue'
 import { splitJsonParts, type JsonTextPart } from '@/utils/json'
-import { isPlaceholderSecretValue } from '@/vars/mask'
 import { desktopApi } from '@/desktop'
 import { desktopSettings } from '@/desktop/settings'
 import type { DesktopMockHit, DesktopMockStatus } from '@/desktop/types'
 import {
-  classifyOutcome,
   compileMockRoutes,
-  conditionKeyOf,
-  createReportId,
-  createRunId,
   dataDigestOf,
-  interfaceVersionOf,
   isSensitiveColumn,
   newDataRowId,
-  nextAttemptFor,
-  planDigestOf,
-  runRowIdentity,
-  sensitiveValuesOfRow,
   shortRunId,
-  summarizeRows,
   type CompiledMockRoute,
   type DataRow,
   type MockRouteConflict,
-  type RunConditions,
-  type RunOutcome,
   type RunReport,
   type RunRow,
 } from '@/utils/runContext'
@@ -68,10 +57,12 @@ import {
  * - Mock 服务：桌面端启动本地 HTTP Mock Server（从接口示例生成路由，也支持延迟），查看命中日志
  * - 运行记录：最近一次运行结果（可导出 JSON / JUnit 报告）
  */
-const TABS = ['集合运行', 'Mock 服务', '运行记录']
+const TABS = ['测试', 'Mock 服务', '运行记录']
 
 const router = useRouter()
-const canvasPage = router.currentRoute.value.name === 'canvas'
+const route = useRoute()
+// 画布模式：/canvas 旧链接经路由重定向到 /test?edit=canvas（P1·13）；查询驱动，可随页切换
+const canvasPage = computed(() => route.name === 'canvas' || route.query.edit === 'canvas')
 const runnerOpen = ref(false)
 function openRunner(tab:0|2){
   project.view = tab
@@ -86,38 +77,10 @@ const ui = useUi()
 const scenarios = useActiveScenarios()
 
 const desktop = desktopApi()
-const MODE_LABEL: Record<ExecMode, string> = {
-  browser: '浏览器直连',
-  proxy: '开发代理',
-  sim: '模拟执行',
-  agent: '本地 Agent',
-}
 const EXEC_MODES: ExecMode[] = ['browser', 'proxy', 'sim', 'agent']
-const OUTCOME_LABEL: Record<RunOutcome, string> = {
-  passed: '通过',
-  failed: '失败',
-  error: '错误',
-  skipped: '跳过',
-  cancelled: '已取消',
-  notRun: '未执行',
-  simulated: '模拟通过',
-}
 const execLabel = computed(() => MODE_LABEL[apis.execMode] ?? apis.execMode)
 
-/** 接口方法 → 执行引擎协议种类（D03 统一支持表校验用） */
-function kindOfMethod(m: string): ExecKind {
-  const p = protoOf(m as HttpMethod)
-  return p === 'HTTP' ? 'http' : (p.toLowerCase() as ExecKind)
-}
-
-function onExecModeChange(ev: Event): void {
-  const v = (ev.target as HTMLSelectElement).value as ExecMode
-  if (EXEC_MODES.includes(v)) apis.setExecMode(v)
-}
-
 /* ---------------- 运行模式 / 计划 ---------------- */
-const hasOverview = ref(false)
-onMounted(() => { hasOverview.value = !!document.getElementById('runOverview') })
 const runKind = ref<'collection' | 'scenario'>('collection')
 
 /** 场景侧栏显式选择场景后，测试页切到场景运行（即使重复点击同一场景） */
@@ -164,14 +127,19 @@ const selected = computed({
   get: () => apis.runnerSelected,
   set: (v) => (apis.runnerSelected = v),
 })
-const running = ref(false)
-const runningTotal = ref(0)
-const runningContext = ref<{modeLabel:string; envName:string}>()
-const stopRequested = ref(false)
-
 /* ---------------- 数据文件（CSV / JSON，可粘贴 / 编辑） ---------------- */
 const iterations = ref(1)
 const assertStop = ref(false)
+/** 是否保留响应正文（脱敏 + 截断，供详情抽屉查看；请求很多时可关闭以节省内存，P0·09） */
+const keepBodies = ref(true)
+/** 失败自动重试次数（P1·15；仅只读请求，写操作不重试） */
+const retry = ref(0)
+/** 运行结束后保留脚本改写的环境变量（P1·17；默认丢弃本次改动） */
+const keepVars = ref(false)
+/** 步骤用例绑定草稿（P1·21）：apiId → 用例名；随测试集保存 */
+const caseBindings = ref<Record<string, string>>({})
+/** 运行前清空本地 Cookie（P1·22；仅桌面端本地 Agent 有 Cookie 容器） */
+const cookieIsolated = ref(false)
 /** 有限并发度：默认 1（顺序执行），1-8 */
 const concurrency = ref(1)
 /** 写操作显式开关：默认不勾选（需显式选择才允许运行写操作） */
@@ -358,6 +326,7 @@ function clearData(): void {
   dataError.value = ''
   selectedDataRows.value = new Set()
   pasteText.value = ''
+  selectedDsId.value = '' // 命名数据集选择一并清除
 }
 
 function toggleDataRow(i: number): void {
@@ -367,19 +336,7 @@ function toggleDataRow(i: number): void {
   selectedDataRows.value = next
 }
 
-/* ---------------- 运行报告 / 条件（W06：不可变 runId、条件合并、来源固化） ---------------- */
-const reports = ref<RunReport[]>([])
-const activeReportId = ref('')
-const lastReport = computed<RunReport | null>(() => {
-  if (!reports.value.length) return null
-  return (
-    reports.value.find((r) => r.id === activeReportId.value) ??
-    reports.value[reports.value.length - 1] ??
-    null
-  )
-})
-const rows = computed<RunRow[]>(() => lastReport.value?.rows ?? [])
-
+/* ---------------- 运行报告筛选 ---------------- */
 type ReportFilter = 'all' | 'failed' | 'passed' | 'simulated' | 'skipped' | 'cancelled' | 'notRun'
 const REPORT_FILTERS: Array<{ value: ReportFilter; label: string }> = [
   { value: 'all', label: '全部' },
@@ -405,38 +362,7 @@ function setActiveReport(id: string): void {
 function reportOutcomeLabel(r: RunRow): string {
   return OUTCOME_LABEL[r.outcome] ?? r.outcome
 }
-/** 运行中实时进度行（仅 UI 进度展示；最终结果以报告为准） */
-const liveRows = ref<RunRow[]>([])
-const feedback = ref<Record<string,StepFeedback>>({})
-const traces = ref<FlowTrace[]>([])
-const runSummary = ref('')
 const breaks = ref<string[]>([])
-const paused = ref('')
-let releasePause: ((step:boolean)=>void) | undefined
-function resume(step:boolean) { releasePause?.(step) }
-function waitForResume(id:string,signal:AbortSignal) {
-  return new Promise<boolean>((resolve)=>{
-    const abort = () => finish(false)
-    function finish(single:boolean) {
-      signal.removeEventListener('abort',abort)
-      paused.value=''
-      releasePause=undefined
-      resolve(single)
-    }
-    paused.value=id
-    releasePause=finish
-    if(signal.aborted) abort()
-    else signal.addEventListener('abort',abort,{once:true})
-  })
-}
-watch(() => scenarios.active?.id, () => {
-  feedback.value = {}
-  traces.value = []
-  breaks.value = []
-  liveRows.value = []
-  runSummary.value = ''
-})
-let controller: AbortController | null = null
 
 /** 可运行接口（HTTP 方法含 HEAD/OPTIONS；WS/MCP/A2A 由单独协议流程覆盖） */
 const runnable = computed(() =>
@@ -475,30 +401,13 @@ interface SavedViewState {
   reportFilter?: string
 }
 
-/** 密钥值列表（环境 + 集合变量中标记 secret 的值，URL 摘要脱敏用） */
-// 版本只在本页面有效，重载后无法确认等价，保守地创建关联报告。密钥不参与可导出的摘要。
-let configVersion = createRunId()
-watch([() => project.envs, () => project.globalVars, () => apis.collection,
-  () => apis.runVars, () => desktopSettings], () => { configVersion = createRunId() },
-  {deep:true, flush:'sync'})
-
-const secretValues = computed<string[]>(() => {
-  const out: string[] = []
-  const push = (v: { value: string; secret?: boolean; type?: string }): void => {
-    if ((v.secret === true || v.type === 'secret') && v.value && !isPlaceholderSecretValue(v.value)) {
-      out.push(v.value)
-    }
-  }
-  project.globalVars.forEach(push)
-  for (const e of project.envs) e.vars.forEach(push)
-  for (const v of apis.collection.variables) push(v)
-  return out
-})
-
 /** 只存摘要 / 状态 / 断言 / 耗时，脚本日志等正文不落存储；数据行原文不进入报告 */
 function toSavedRow(r: RunRow): SavedRunRow {
   const copy: RunRow = { ...r }
   delete (copy as Partial<RunRow>).logs
+  // 响应正文仅运行期间留存，不写入会话持久化
+  delete (copy as Partial<RunRow>).responseBody
+  delete (copy as Partial<RunRow>).responseBodyTruncated
   return copy as SavedRunRow
 }
 
@@ -552,7 +461,7 @@ function restoreViewState(): boolean {
       .filter((rp) => rp && typeof rp === 'object' && Array.isArray(rp.rows))
       .map((rp) => ({
         ...rp,
-        rows: rp.rows.map((r) => ({ ...r, logs: [] })),
+        rows: rp.rows.map((r) => ({ ...r, logs: [], responseBody: undefined })),
       }))
     activeReportId.value = state.activeReportId ?? reports.value[reports.value.length - 1]?.id ?? ''
     if (
@@ -604,7 +513,7 @@ onMounted(() => {
     // 恢复了已保存的报告：显式告知来源，由用户决定是否清除（P1·04）
     restoredNotice.value = true
   }
-  if (canvasPage) {
+  if (canvasPage.value) {
     runKind.value = 'scenario'
     project.view = 0
   }
@@ -629,7 +538,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('beforeunload', onBeforeUnload)
   saveViewState()
-  controller?.abort()
+  stopRun() // 运行引擎内部会中止进行中的请求
   offHit?.()
 })
 
@@ -647,23 +556,11 @@ watch(
   { immediate: true },
 )
 
-function toggleSel(i: number): void {
-  const next = new Set(selected.value)
-  if (next.has(i)) next.delete(i)
-  else next.add(i)
-  selected.value = next
-}
-function selectAll(): void {
-  selected.value = new Set(runnable.value.map((r) => r.i))
-}
-function selectNone(): void {
-  selected.value = new Set()
-}
-
 /** 运行前确认（F05）：列出执行位置 / 环境 / 写操作，确认后才真正发请求 */
 const pendingList = computed(() => runnable.value.filter((r) => selected.value.has(r.i)))
 
 const planSteps = computed<PlanStep[]>(() => {
+  if (activeKind.value === 'suite') return suitePlanSteps.value
   if (runKind.value === 'scenario') {
     return activeSteps.value.map((s, k) => ({
       key: s.key,
@@ -700,27 +597,8 @@ const currentEnvName = computed(() => project.envs[project.envIndex ?? 0]?.name 
 const displayContext = computed(() => (running.value ? runningContext.value :
   project.view === 2 ? lastReport.value : undefined) ??
   { modeLabel: execLabel.value, envName: currentEnvName.value })
-/** 未配置时传空串：由确认框统一显示占位并按「变量未解析」提示 */
-const currentBaseUrl = computed(() => project.envVar('baseUrl') || '')
 
-/** D03：测试入口统一校验「执行模式 × 协议」支持表（与下拉 / 单请求 / 批量共用） */
-function protocolIssues(plan:PlanStep[], mode = apis.execMode) {
-  const out: Array<{ stepNo: number; name: string; method: string; reason: string }> = []
-  for (const s of plan) {
-    if (s.idx < 0) continue
-    const support = execModeSupport(kindOfMethod(s.method), mode)
-    if (!support.supported) {
-      out.push({
-        stepNo: s.stepNo,
-        name: s.name,
-        method: s.method,
-        reason: support.reason ?? '当前执行模式不支持该协议',
-      })
-    }
-  }
-  return out
-}
-const planProtocolIssues = computed(()=>protocolIssues(planSteps.value))
+const planProtocolIssues = computed(()=>protocolIssuesOf(runnerDeps, planSteps.value))
 
 const execModeOptions = computed(() =>
   EXEC_MODES.map((m) => {
@@ -743,889 +621,490 @@ const planWriteSteps = computed(() =>
   planSteps.value.filter(writes),
 )
 
-/** 运行前统一校验：协议支持表 + 写操作显式选择；返回阻止原因（null = 可运行） */
-function validateFlow(plan:PlanStep[]) {
-  const ids=new Set(plan.map(s=>s.key))
-  const steps=scenarios.active?.steps??[]
-  return issue(steps.map(s=>ids.has(s.id)?s:{...s,enabled:false}),s=>apis.items.find(a=>a.id===s.apiId)?.url)
-}
-function runBlockReason(plan:PlanStep[]): string | null {
-  const unsupported=protocolIssues(plan)
-  const writeSteps = plan.filter(writes)
-  if(canvasPage && plan.some(s=>breaks.value.includes(s.key)) && Number(concurrency.value)>1)
-    return '使用断点时请将并发度设为 1'
-  if(runKind.value==='scenario'){
-    const problem=validateFlow(plan)
-    if(problem)return problem
-  }
-  if (unsupported.length) {
-    const first = unsupported[0]!
-    const more = unsupported.length > 1 ? ` 等 ${unsupported.length} 个步骤` : ''
-    return `步骤「${first.name}」（${first.method}）${more}：${first.reason}`
-  }
-  if (writeSteps.length && !allowWriteOps.value) {
-    return '计划包含 ' + writeSteps.length + ' 个写操作（' + writeSteps.map(s => s.wireMethod + ' ' + s.name).join('、') +
-      '）：请先勾选「允许执行写操作」后再运行'
-  }
-  return null
-}
-
-function confirmNotes(plan:PlanStep[],partial:boolean) {
-  const notes: string[] = []
-  if (apis.execMode !== 'sim') notes.push('批量 HTTP 和 SSE 每步只发送一次，不自动跟随跳转或重试认证。')
-  if(partial)notes.push('局部调试将按原顺序运行下列步骤，包括必需的上游映射和条件来源。')
-  if(plan.some(s=>breaks.value.includes(s.key)))notes.push('已设置断点，到达对应步骤前将暂停。')
-  if(plan.some(s=>s.bindings?.length))notes.push('本场景使用上游响应传参或条件判断，实际发送数量及参数按运行结果确定。')
-  const missing = plan.filter((s) => s.idx < 0).length
-  if (missing) notes.push(`${missing} 个步骤关联的接口已删除，将跳过并标记`)
-  if (dataRows.value.length)
-    notes.push(`数据文件「${dataFileName.value || '本地数据'}」共 ${dataRows.value.length} 行，迭代 ${iterCount.value} 次`)
-  else if (iterCount.value > 1) notes.push(`无数据文件，重复迭代 ${iterCount.value} 次（每次独立运行变量）`)
-  if (apis.execMode === 'sim')
-    notes.push('当前为模拟执行：零真实网络流量，结果标注为模拟通过，不记为真实通过')
-  return notes
-}
-
-function debugRun(id:string,mode:DebugRange){
-  requestRun(debugScope(scenarios.active?.steps??[],id,mode))
-}
-function preparePlan(ids?: Set<string>, retry?: Retry) {
-  const parent = retry?.parent
-  const isScenario = runKind.value === 'scenario'
-  const sc = isScenario ? scenarios.active : null
-  const range = parent?.debugStepIds ? new Set(parent.debugStepIds) : ids
-  const fullPlan = planSteps.value.filter(s => !range || range.has(s.key))
-  const iters = iterCount.value
-  const planDigest = planDigestOf(fullPlan, iters)
-  if (parent) {
-    if (parent.scenarioId !== sc?.id || !parent.stepIds ||
-        parent.iterations !== iters || parent.stepIds.length !== fullPlan.length ||
-        fullPlan.some(s => !parent.stepIds?.includes(s.key) || s.idx < 0 ||
-          !Object.hasOwn(parent.apiVersions, s.apiId)) ||
-        (parent.debugStepIds && parent.planDigest !== planDigest)) {
-      ui.toast('原步骤或迭代已变化，请重新选择运行范围')
-      return
-    }
-    if (retry?.failed && fullPlan.some(s => s.bindings?.length)) {
-      ui.toast('有上下游依赖，请运行完整场景以重新获取参数')
-      return
-    }
-  }
-  if (fullPlan.some(s => !s.apiId || !s.key) || new Set(fullPlan.map(s => s.key)).size !== fullPlan.length) {
-    ui.toast('缺少唯一的步骤或接口标识，请重新选择')
-    return
-  }
-  if (!fullPlan.length) {
-    ui.toast(isScenario ? '当前场景没有启用的步骤' : '请先勾选要运行的接口')
-    return
-  }
-  if (dataError.value || !dataCount.value) {
-    ui.toast(dataError.value || '请至少选择一行数据或清除数据文件')
-    return
-  }
-  const envIdx = project.envIndex ?? 0
-  const envId = project.envs[envIdx]?.id ?? ''
-  const dataList = dataRows.value.map(r => ({ id:r.id, values:{ ...r.values } }))
-  const selection = planUnits(fullPlan, dataList, selectedDataRows.value, iters, (step, vars) => ({
-    url: apis.buildUrlAt(step.idx, vars, envIdx),
-    fixed: /^[a-z]+:\/\//i.test(apis.items[step.idx]?.url ?? ''),
-  }), retry)
-  if (!selection) {
-    ui.toast('原数据行或步骤已不存在，请重新选择')
-    return
-  }
-  const activeSet = new Set(selection.units.flatMap(u => u.steps))
-  const planned = fullPlan.filter(s => activeSet.has(s))
-  const block = runBlockReason(planned)
-  if (block) {
-    if (canvasPage && !validateFlow(planned)) openRunner(0)
-    ui.toast(block)
-    return
-  }
-  const apiVersions = Object.fromEntries(fullPlan.map(s => [s.apiId, apiVersionOf(apis.items[s.idx])]))
-  const projectName = scope ? source.contextLabel.value :
-    [source.workspaceName.value || '本地集合', apis.collection.name].filter(Boolean).join(' / ')
-  const revision = scope ? source.onlineRev.value : undefined
-  const contextKey = currentSource()
-  const envName = currentEnvName.value
-  const mode = apis.execMode
-  const notes = confirmNotes(planned, !!range)
-  const rowIds = new Set(selection.rowIds)
-  if (planned.some(s => s.bindings?.length || apis.items[s.idx]?.pre))
-    notes.push('上游变量和脚本参数待解析。若实际主机或方法变化，将阻止发送并要求重新核对。')
-  if (selection.rowIds.length) {
-    const rows = dataList.flatMap((row, i) => rowIds.has(row.id) ? [i+1] : [])
-    notes.push('本次数据行：' + rows.join('、'))
-  }
-  const summary = [projectName, '变量环境 ' + envName, ...selection.groups.map(g =>
-    '实际目标 ' + g.origin + ' · ' + g.methods.join(' / ') + ' × ' + g.total)].join('；')
-  return {
-    ...selection, planned, fullPlan, parent, range, envIdx, envId, envName, iters,
-    dataDigest: dataDigestOf(dataHeaders.value, dataList.filter(r => rowIds.has(r.id))),
-    apiVersions, contextKey, revision, projectName, mode, summary, notes, planDigest,
-    baseUrl: targetOrigin(currentBaseUrl.value) || '未配置基址',
-    scenarioName: sc?.name, scenarioId: sc?.id, intervalMs: Math.max(0, sc?.intervalMs ?? 0),
-    stopOnError: !!sc && sc.stopOnError !== false,
-    assertStopNow: assertStop.value, allowWrite: allowWriteOps.value,
-    workers: Math.min(8, Math.max(1, Math.floor(Number(concurrency.value)) || 1)),
-    breakAt: new Set(breaks.value), dataList, headersSnapshot: [...dataHeaders.value],
-    frozenVersion: configVersion, dataVersion: currentDataDigest.value, selection: selectedRowKey(),
-  }
-}
-
-type RunPlan = NonNullable<ReturnType<typeof preparePlan>>
-
-function selectedRowKey() {
-  return JSON.stringify(dataRows.value.filter((_, i) => selectedDataRows.value.has(i)).map(r => r.id))
-}
-
-function currentSource() {
-  return scope
-    ? JSON.stringify([scenarioScope(), source.onlineContextKey.value, source.onlineRev.value, source.onlineRootHash.value])
-    : JSON.stringify([scenarioScope(), source.mode.value, source.workspaceRoot.value, source.workspaceActiveCollectionId.value])
-}
-
-function requestRun(ids?: Set<string>, retry?: Retry): void {
-  if (running.value || !project.guard('runtest')) return
-  if (scope !== scenarioScope() || (scope && !source.onlineSnapshot.value)) {
-    ui.toast('项目已切换或尚未加载，请重新打开运行设置')
-    return
-  }
-  const plan = preparePlan(ids, retry)
-  if (!plan) return
-  if (canvasPage) runnerOpen.value = false
-  ui.openModal({
-    title: plan.scenarioId ? '确认运行场景' : '确认运行集合',
-    component: RunConfirmDialog,
-    props: {
-      groups: plan.groups,
-      projectName: plan.projectName,
-      notes: plan.notes,
-      envName: plan.envName,
-      baseUrl: plan.baseUrl,
-      mode: plan.mode,
-      modeLabel: MODE_LABEL[plan.mode],
-      totalRequests: plan.total,
-      scenarioName: plan.scenarioName,
-      dataRows: plan.rowIds.length,
-      iterations: plan.iters,
-      concurrency: plan.workers,
-      assertPolicy: plan.assertStopNow ? '断言失败后立即停止' : '断言失败后继续执行',
-      onConfirm: (mode: ExecMode) => {
-        if (running.value || !project.guard('runtest')) return
-        if (plan.contextKey !== currentSource() || plan.frozenVersion !== configVersion ||
-            plan.allowWrite !== allowWriteOps.value || plan.iters !== iterCount.value ||
-            plan.dataVersion !== currentDataDigest.value || plan.selection !== selectedRowKey() ||
-            plan.planDigest !== planDigestOf(planSteps.value.filter(s => !plan.range || plan.range.has(s.key)), plan.iters) ||
-            plan.envIdx !== (project.envIndex ?? 0) || plan.scenarioId !== (runKind.value === 'scenario' ? scenarios.active?.id : undefined) ||
-            plan.fullPlan.some(s => apiVersionOf(apis.items[s.idx]) !== plan.apiVersions[s.apiId]) ||
-            (mode !== plan.mode && mode !== 'sim') || protocolIssues(plan.planned, mode).length) {
-          ui.toast('运行计划已变更或不支持该模式，请重新确认')
-          return
-        }
-        void runPlan({ ...plan, mode })
-      },
-    },
-  })
-}
-
-function waitAbortable(ms: number, signal: AbortSignal): Promise<void> {
-  return new Promise((resolve) => {
-    if (signal.aborted || ms <= 0) {
-      resolve()
-      return
-    }
-    const timer = setTimeout(() => {
-      signal.removeEventListener('abort', onAbort)
-      resolve()
-    }, ms)
-    const onAbort = (): void => {
-      clearTimeout(timer)
-      resolve()
-    }
-    signal.addEventListener('abort', onAbort, { once: true })
-  })
-}
-
-/** 报告级执行器（按计划内协议归纳；单协议时取该协议实际执行器） */
-function reportExecutorOf(mode: ExecMode, steps: PlanStep[]): ExecutorKind {
-  const set = new Set<ExecutorKind>()
-  for (const s of steps) {
-    if (s.idx < 0) continue
-    set.add(resolveExecutor(mode, kindOfMethod(s.method)))
-  }
-  if (set.size === 1) return [...set][0] ?? 'browser'
-  if (mode === 'sim') return 'sim'
-  if (mode === 'proxy') return 'proxy'
-  if (mode === 'agent') return 'agent'
-  return 'browser'
-}
-
-function sortReportRows(list: RunRow[]): RunRow[] {
-  return [...list].sort(
-    (a, b) =>
-      a.iteration - b.iteration ||
-      (a.dataRow ?? -1) - (b.dataRow ?? -1) ||
-      a.stepIndex - b.stepIndex ||
-      a.attempt - b.attempt,
-  )
-}
-
-/** 只消费已确认范围。每次重跑生成关联报告，原报告不可变。 */
-async function runPlan(plan: RunPlan): Promise<void> {
-  const { fullPlan, parent, range, mode: snapMode, envIdx, envName, envId, iters, workers,
-    dataList, headersSnapshot, scenarioId, scenarioName, intervalMs, stopOnError,
-    assertStopNow, breakAt, apiVersions, planDigest, frozenVersion, units: activeUnits } = plan
-  stateDisabled.value = false
-  running.value = true
-  runningTotal.value = plan.total
-  stopRequested.value = false
-  liveRows.value = []
-  feedback.value = {}
-  traces.value = []
-  runSummary.value = ''
-  let singleStep = false
-  const details = new WeakMap<RunUnit,ReturnType<typeof traceFields>>()
-  const modeLabel = MODE_LABEL[snapMode]
-  runningContext.value = { modeLabel, envName }
-  if (scenarioId) {
-    scenarios.updateScenario(scenarioId, { concurrency: workers, allowWrite: plan.allowWrite })
-  }
-  const startedAt = new Date().toISOString()
-  controller = new AbortController()
-  const signal = controller.signal
-  const dataDigestNow = plan.dataDigest
-  const conditions: RunConditions = {
-    configVersion: frozenVersion,
-    apiVersions,
-    interfaceVersion: interfaceVersionOf(apiVersions),
-    planDigest,
-    dataDigest: dataDigestNow,
-    dataRowCount: plan.rowIds.length,
-    envId, envName, mode: snapMode, modeLabel,
-    executor: reportExecutorOf(snapMode, plan.planned),
-    iterations: iters, scenarioId, scenarioName,
-  }
-  const conditionKey = conditionKeyOf(conditions)
-  const runId = createRunId()
-  const prevByIdentity = new Map(parent?.rows.map(r => [runRowIdentity(r), r]))
-  const plannedIdentities: Array<{ identity: string; unit: RunUnit; step: PlanStep }> = []
-  for (const unit of activeUnits) {
-    for (const step of unit.steps) {
-      plannedIdentities.push({
-        identity: identityOf(unit.iteration, unit.dataRowId, step),
-        unit,
-        step,
-      })
-    }
-  }
-  const scopePlanned = plannedIdentities.length
-
-  const makeBaseRow = (
-    unit: RunUnit,
-    step: PlanStep,
-    attempt: number,
-    over: Partial<RunRow>,
-  ): RunRow => {
-    const kind = kindOfMethod(step.method)
-    const now = new Date().toISOString()
-    return {
-      key: `${runId}-${unit.iteration}-${unit.dataRowId ?? 'nodata'}-${step.stepIndex}-${attempt}`,
-      runId,
-      idx: step.idx,
-      apiId: step.apiId,
-      apiVersion: apiVersions[step.apiId] ?? 'missing',
-      name: step.name,
-      method: step.wireMethod,
-      stepLabel: step.label,
-      stepId: step.key,
-      url: unit.origins.get(step.key),
-      stepIndex: step.stepIndex,
-      iteration: unit.iteration,
-      dataRow: dataList.length ? unit.drIndex : undefined,
-      dataRowId: unit.dataRowId,
-      dataDigest: unit.dataDigest,
-      attempt,
-      outcome: 'error',
-      simulated: snapMode === 'sim',
-      pass: false,
-      notSent: false,
-      preFailed: false,
-      skipped: false,
-      status: 0,
-      statusText: '',
-      elapsed: 0,
-      assertions: [],
-      logs: [],
-      startedAt: now,
-      executedAt: now,
-      envId,
-      envName,
-      mode: snapMode,
-      modeLabel,
-      executor: resolveExecutor(snapMode, kind),
-      ...over,
-    }
-  }
-
-  const results = new WeakMap<RunUnit,Map<string,unknown>>()
-  const sources = new Set(fullPlan.flatMap(s=>s.bindings?.map(b=>b.source)??[]))
-  const runStep = async (unit: RunUnit, step: PlanStep): Promise<RunRow> => {
-    const identityKey = identityOf(unit.iteration, unit.dataRowId, step)
-    const prev = prevByIdentity.get(identityKey)
-    const attempt = prev
-      ? nextAttemptFor([prev], {
-          apiId: step.apiId,
-          iteration: unit.iteration,
-          dataRowId: unit.dataRowId,
-          stepIndex: step.stepIndex,
-          stepId: step.key,
-        })
-      : 1
-    const rowStartedAt = new Date().toISOString()
-    if (step.idx < 0) {
-      return makeBaseRow(unit, step, attempt, {
-        outcome: 'skipped',
-        skipped: true,
-        notSent: true,
-        statusText: '已跳过（接口已删除）',
-        error: '关联接口已删除，已跳过',
-        startedAt: rowStartedAt,
-        executedAt: new Date().toISOString(),
-      })
-    }
-    const x = apis.items[step.idx]
-    const changed = () => currentSource() !== plan.contextKey || (project.envs[envIdx]?.id ?? '') !== envId ||
-      apis.items[step.idx]?.id !== step.apiId || apiVersionOf(apis.items[step.idx]) !== apiVersions[step.apiId]
-    if (!x || changed()) return makeBaseRow(unit, step, attempt, {
-      notSent:true, preFailed:true, error:'项目、环境或接口已变化，请重新确认',
-    })
-    const outputs=results.get(unit)??new Map<string,unknown>()
-    results.set(unit,outputs)
-    let flowInputs:Input[]
-    const rawInputs: string[] = []
-    try{
-      const inputs=resolveInputs(step.bindings??[],outputs,rawInputs)
-      if(!inputs)return makeBaseRow(unit,step,attempt,{outcome:'skipped',skipped:true,notSent:true,statusText:'条件不满足'})
-      flowInputs=inputs
-    }catch(e){
-      return makeBaseRow(unit,step,attempt,{notSent:true,preFailed:true,statusText:'取值失败',error:(e as Error).message})
-    }
-    const kind = kindOfMethod(step.method)
-    const dataRow = dataList.length ? dataList[unit.drIndex] : undefined
-    const scopedSecrets = apis.secretValuesAt(step.idx,unit.sharedRun,envIdx)
-    const rowSecrets = dataRow
-      ? [...secretValues.value, ...scopedSecrets, ...sensitiveValuesOfRow(headersSnapshot, dataRow.values)]
-      : [...secretValues.value,...scopedSecrets]
-    // sim 模式：snapMode === 'sim' 由 runOnce → execute 在协议分支前短路到模拟器，零网络 / IPC
-    rowSecrets.push(...rawInputs,...flowInputs.map(input=>String(input.value)))
-    const outcomeRes = await apis.runOnce(step.idx, {
-      checkPlan: req => {
-        if (changed() || signal.aborted) return '计划已变化或取消，请重新确认'
-        if (snapMode === 'sim') return
-        const origin = unit.origins.get(step.key)
-        if (req.method !== step.wireMethod || !origin || origin !== targetOrigin(req.url, step.method))
-          return '方法或目标主机变化，已阻止发送，请核对目标并重新确认'
-      },
-      flowInputs,
-      mode: snapMode,
-      kind,
-      envIdx,
-      sharedRun: unit.sharedRun,
-      signal,
-      onFrame: () => undefined,
-    })
-    const mask = requestPrivacy(outcomeRes.request, rowSecrets, undefined, outcomeRes.result).text
-    const sent = outcomeRes.request?.url
-    const r = outcomeRes.result
-    if(canvasPage)details.set(unit,traceFields(outcomeRes.request?.body,r.body,flowInputs,unit.sharedRun))
-    const assertions = outcomeRes.assertions ?? []
-    const notSent = !!outcomeRes.notSent
-    const preFailed = !!outcomeRes.preFailed
-    const cancelled =
-      stopRequested.value && !r.ok && (r.error?.phase === 'abort' || signal.aborted)
-    const outcomeKind = classifyOutcome({
-      mode: snapMode,
-      ok: !!r.ok,
-      status: r.status,
-      method: step.method,
-      notSent,
-      preFailed,
-      skipped: false,
-      scriptError: outcomeRes.scriptError,
-      assertions,
-      error: r.error,
-      cancelled,
-    })
-    const pass = outcomeKind === 'passed'
-    if(sources.has(step.key)&&(pass||outcomeKind==='simulated')&&r.body&&!r.bodyTruncated){
-      try{outputs.set(step.key,JSON.parse(r.body))}catch{/* Missing output blocks dependent requests. */}
-    }
-    const statusText = cancelled
-      ? '已取消'
-      : notSent
-        ? preFailed
-          ? '前置失败，未发送'
-          : '校验失败，未发送'
-        : (r.statusText ?? '')
-    // 冻结执行上下文（W07 共用构造器；批量行固化迭代 / 数据行 ID / 摘要）
-    const execCtx = createExecContext({
-      apiId: step.apiId,
-      apiName: step.name,
-      apiMethod: step.wireMethod,
-      apiIndex: step.idx,
-      envId,
-      envName,
-      envIdx,
-      mode: snapMode,
-      executor: resolveExecutor(snapMode, kind),
-      kind,
-      maskedUrl: flowInputs.some(b=>b.target==='query'||b.target==='path')?'[已隐藏流程参数]':mask(outcomeRes.maskedUrl ?? apis.maskRequestUrl(sent || x?.url || '',step.idx,unit.sharedRun,envIdx)),
-      apiVersion: apiVersions[step.apiId],
-      iteration: unit.iteration,
-      dataRowId: unit.dataRowId,
-      dataDigest: unit.dataDigest ?? dataDigestNow,
-      startedAt: rowStartedAt,
-    })
-    return makeBaseRow(unit, step, attempt, {
-      url: execCtx.maskedUrl,
-      outcome: outcomeKind,
-      pass,
-      notSent,
-      preFailed,
-      skipped: false,
-      status: r.status ?? 0,
-      statusText:mask(statusText),
-      elapsed: Math.round(r.timing?.total ?? 0),
-      assertions:assertions.map(a=>({...a,name:mask(a.name),detail:a.detail && mask(a.detail)})),
-      scriptError: outcomeRes.scriptError && mask(outcomeRes.scriptError),
-      logs: (outcomeRes.logs ?? []).map(mask),
-      error: cancelled
-        ? '用户取消运行'
-        : r.error
-          ? mask(`${r.error.phase}: ${r.error.message}`)
-          : undefined,
-      startedAt: rowStartedAt,
-      executedAt: new Date().toISOString(),
-      requestId: execCtx.requestId,
-      executor: execCtx.executor,
-      simulated: snapMode === 'sim',
-    })
-  }
-
-  const executed = new Map<string, RunRow>()
-  let haltReason = ''
-  let nextUnit = 0
-  const queue = activeUnits.slice()
-
-  const waitInterval = async (hasMore: boolean): Promise<void> => {
-    if (intervalMs > 0 && hasMore && !stopRequested.value && !haltReason) {
-      await waitAbortable(intervalMs, signal)
-    }
-  }
-
-  const worker = async (): Promise<void> => {
-    while (true) {
-      if (stopRequested.value || haltReason) return
-      const unit = queue[nextUnit]
-      nextUnit += 1
-      if (!unit) return
-      for (let si = 0; si < unit.steps.length; si += 1) {
-        if (stopRequested.value || haltReason) return
-        const step = unit.steps[si]!
-        const identityKey = identityOf(unit.iteration, unit.dataRowId, step)
-        if(canvasPage && (singleStep||breakAt.has(step.key))){
-          feedback.value[step.key]={outcome:'running',label:'已暂停'}
-          singleStep=await waitForResume(step.key,signal)
-          if(signal.aborted||stopRequested.value)return
-        }
-        if (canvasPage) feedback.value[step.key] = { outcome:'running', label:'运行中' }
-        details.delete(unit)
-        const row = await runStep(unit, step)
-        if(canvasPage){
-          traces.value.push({
-            id:step.key,row,label:OUTCOME_LABEL[row.outcome],
-            ...(details.get(unit)??{request:[],response:[],variables:[]}),
-          })
-          if(traces.value.length>500)traces.value.shift()
-        }
-        if (canvasPage) feedback.value[step.key] = {
-          outcome: row.outcome,
-          assertions:row.assertions.length,
-          label: row.outcome === 'passed' && row.status
-            ? '✓ ' + row.status + ' · ' + row.elapsed + 'ms'
-            : (row.status ? row.status + ' · ' : '') + OUTCOME_LABEL[row.outcome] + ' ' + row.elapsed + 'ms',
-        }
-        executed.set(identityKey, row)
-        liveRows.value.push(row)
-        const assertFailed = row.assertions.some((a) => !a.pass)
-        const notPass = row.outcome !== 'passed' && row.outcome !== 'simulated'
-        if (stopOnError && notPass && row.statusText!=='条件不满足' && !haltReason) {
-          haltReason = row.skipped
-            ? '步骤接口缺失'
-            : row.notSent
-              ? '前置失败未发送'
-              : row.outcome === 'cancelled'
-                ? '手动停止'
-                : '遇错停止'
-        }
-        if (!haltReason && assertStopNow && assertFailed) haltReason = '断言失败停止'
-        if (stopRequested.value || haltReason) return
-        if (si < unit.steps.length - 1) await waitInterval(true)
+/* ---------------- 运行引擎（useCollectionRunner，自本文件抽出） ---------------- */
+const runnerDeps = {
+  apis, project, ui, source, scenarios,
+  scope, canvasPage: () => canvasPage.value,
+  runKind, planSteps, iterCount, concurrency, assertStop, allowWriteOps,
+  dataError, dataFileName, dataRows, dataHeaders, selectedDataRows, currentDataDigest, dataCount,
+  breaks, keepBodies, retry, keepVars, caseBindings,
+  onRunStart: () => { stateDisabled.value = false },
+  beforeRun: async () => {
+    // P1·22：勾选「从空 Cookie 开始」时，运行前清空本地 Cookie 容器
+    if (cookieIsolated.value && desktop) {
+      try {
+        await desktop.net.clearCookies()
+        ui.toast('已清空本地 Cookie：本次运行从空 Cookie 开始')
+      } catch {
+        /* 清空失败不阻塞运行 */
       }
-      results.delete(unit)
-      if (workers === 1) await waitInterval(nextUnit < queue.length)
     }
-  }
-  await Promise.all(
-    Array.from({ length: Math.min(workers, queue.length) }, () => worker()),
-  )
-
-  running.value = false
-  controller = null
-  project.runCount++
-
-  const userStopped = stopRequested.value
-  const newRowsByIdentity = new Map<string, RunRow>(executed)
-  for (const p of plannedIdentities) {
-    if (newRowsByIdentity.has(p.identity)) continue
-    const prev = prevByIdentity.get(p.identity)
-    const attempt = prev?.attempt ?? 1
-    const outcome: RunOutcome = userStopped ? 'cancelled' : 'notRun'
-    newRowsByIdentity.set(
-      p.identity,
-      makeBaseRow(p.unit, p.step, attempt, {
-        outcome,
-        pass: false,
-        notSent: true,
-        statusText: userStopped ? '已取消（未执行）' : '未执行（提前结束）',
-        error: userStopped ? '用户取消运行，该请求未执行' : `运行提前结束（${haltReason || '停止'}），该请求未执行`,
-      }),
-    )
-  }
-  const runRows = plannedIdentities.map((p) => newRowsByIdentity.get(p.identity)!)
-  const runCounts = summarizeRows(runRows)
-  if(canvasPage){
-    runSummary.value = [runCounts.passed+' 通过',runCounts.failed+' 失败',runCounts.errors+' 错误',runCounts.skipped+' 跳过',
-      runCounts.simulated && runCounts.simulated+' 模拟',runCounts.cancelled && runCounts.cancelled+' 取消',
-      runCounts.notRun && runCounts.notRun+' 未执行'].filter(Boolean).join(' / ')
-    for(const p of plannedIdentities){
-      const row=newRowsByIdentity.get(p.identity)!
-      if(!executed.has(p.identity) && (!feedback.value[p.step.key]||feedback.value[p.step.key]?.label==='已暂停'))
-        feedback.value[p.step.key]={outcome:row.outcome,label:OUTCOME_LABEL[row.outcome]}
-    }
-  }
-
-  const finalRows = sortReportRows(runRows)
-  const counts = summarizeRows(finalRows)
-  const finishedAt = new Date().toISOString()
-  const haltedLabel = userStopped ? undefined : haltReason && haltReason !== '手动停止' ? haltReason : undefined
-  const newReport: RunReport = {
-    projectName: plan.projectName,
-    revision: plan.revision,
-    selectedRowIds: plan.rowIds,
-    stepIds: fullPlan.map(step => step.key),
-    id: createReportId(),
-    configVersion: conditions.configVersion,
-    debugStepIds: range ? fullPlan.map(step => step.key) : undefined,
-    runId,
-    originRunId: runId,
-    sourceRunIds: [runId],
-    parentRunId: parent?.runId,
-    linkedRunId: parent?.runId,
-    linkedReportId: parent?.id,
-    startedAt,
-    finishedAt,
-    mode: snapMode,
-    modeLabel,
-    executor: conditions.executor,
-    envId,
-    envName,
-    scenarioId,
-    scenarioName,
-    iterations: iters,
-    dataDigest: dataDigestNow,
-    dataRowCount: plan.rowIds.length,
-    apiVersions,
-    interfaceVersion: conditions.interfaceVersion,
-    planDigest,
-    conditionKey,
-    ...counts,
-    stopped: userStopped,
-    haltedBy: haltedLabel,
-    selected: scopePlanned,
-    assertStop: assertStopNow,
-    targetSummary: modeLabel + ' · ' + plan.summary,
-    rows: finalRows,
-  }
-  reports.value = [...reports.value, newReport]
-  activeReportId.value = newReport.id
-  project.view = 2
-  if (canvasPage) runnerOpen.value = false
-
-  const failTotal = runCounts.failed + runCounts.errors
-  const plain = (v: { executed: number }): string => `执行 ${v.executed} / 共 ${scopePlanned}`
-  if (userStopped) {
-    ui.toast(
-      `已停止（cancelled ${runCounts.cancelled} · 未执行 ${runCounts.notRun}）：${plain(runCounts)} / 失败 ${failTotal}`,
-    )
-  } else if (haltReason) {
-    ui.toast(
-      `提前结束（${haltReason}）：${plain(runCounts)} / 未执行 ${runCounts.notRun} / 失败 ${failTotal}`,
-    )
-  } else if (failTotal) {
-    ui.toast(`运行完成：${runCounts.passed} 通过 / ${runCounts.failed} 失败 / ${runCounts.errors} 错误`)
-  } else if (runCounts.simulated) {
-    ui.toast(`模拟执行完成：${runCounts.simulated} 项断言通过（模拟结果，不计为真实通过）`)
-  } else {
-    ui.toast(`运行完成：${runCounts.passed} 个请求全部通过`)
-  }
-}
-
-function stopRun(): void {
-  stopRequested.value = true
-  controller?.abort()
-}
-
-function rerunDataRows(set: Set<number>): void {
-  if (running.value) return
-  if (!dataRows.value.length) {
-    ui.toast('没有数据文件，无法按行重跑')
-    return
-  }
-  const valid = [...set].filter((i) => i >= 0 && i < dataRows.value.length)
-  if (!valid.length) {
-    ui.toast('请先选择要重跑的数据行')
-    return
-  }
-  if (!project.guard('runtest')) return
-  const rowIds = new Set(valid.map(i => dataRows.value[i]!.id))
-  requestRun(undefined, { parent: lastReport.value ?? undefined, rowIds })
-}
-
-function rerunSelected(): void {
-  rerunDataRows(selectedDataRows.value)
-}
-
-function rerunRow(r: RunRow): void {
-  if (!r.dataRowId || !dataRows.value.some(d => d.id === r.dataRowId)) {
-    ui.toast('原数据行已不存在，请重新选择')
-    return
-  }
-  requestRun(undefined, { parent: lastReport.value!, rowIds: new Set([r.dataRowId]) })
-}
-
-function activeFailedRows(): RunRow[] {
-  return rows.value.filter(r => r.outcome === 'failed' || r.outcome === 'error')
-}
-
-function rerunFailed(): void {
-  const failed = activeFailedRows()
-  if (failed.length) requestRun(undefined, { parent: lastReport.value!, failed })
-}
-
-function rerunFailedDataRows(): void {
-  const failed = activeFailedRows()
-  if (failed.some(r => !r.dataRowId)) {
-    ui.toast('无法定位原数据行，请重新选择')
-    return
-  }
-  requestRun(undefined, { parent: lastReport.value!, rowIds: new Set(failed.map(r => r.dataRowId!)) })
-}
-
-/**
- * 导出 JSON 报告（W06）：固化运行条件、来源 runId、父/关联运行与每行来源字段；
- * 模拟结果保留 simulated 状态与执行方式，不记为真实通过；数据行原文 / 敏感值不写入。
- */
-function exportJsonReport(): void {
-  const rep = lastReport.value
-  if (!rep) return
-  const payload = {
-    kind: 'specferry.run-report',
-    schemaVersion: 2,
-    collection: rep.projectName,
-    revision: rep.revision,
-    stepIds: rep.stepIds,
-    selectedRowIds: rep.selectedRowIds,
-    targetSummary: rep.targetSummary,
-    reportId: rep.id,
-    runId: rep.runId,
-    originRunId: rep.originRunId,
-    sourceRunIds: rep.sourceRunIds,
-    parentRunId: rep.parentRunId,
-    linkedRunId: rep.linkedRunId,
-    linkedReportId: rep.linkedReportId,
-    conditions: {
-      configVersion:rep.configVersion,
-      apiVersions: rep.apiVersions,
-      interfaceVersion: rep.interfaceVersion,
-      planDigest: rep.planDigest,
-      dataDigest: rep.dataDigest,
-      dataRowCount: rep.dataRowCount,
-      envId: rep.envId,
+  },
+  onOpenRunner: () => openRunner(0),
+  onRequestRun: () => { runnerOpen.value = false },
+  onRunFinished: () => { if (canvasPage.value) runnerOpen.value = false },
+  onRunHistory: (rep: RunReport) => {
+    // P1·11：本机运行历史（IndexedDB，每作用域最近 50 次；不含响应正文与密钥）
+    void appendRunHistory({
+      id: rep.id,
+      scopeKey: historyScopeKey.value,
+      planName: rep.scenarioName || currentSet.value?.name || rep.projectName || '未命名运行',
+      kind: rep.scenarioId ? 'scenario' : 'collection',
+      at: rep.finishedAt,
       envName: rep.envName,
       mode: rep.mode,
       modeLabel: rep.modeLabel,
       executor: rep.executor,
-      iterations: rep.iterations,
-      scenarioId: rep.scenarioId,
-      scenarioName: rep.scenarioName,
-    },
-    conditionKey: rep.conditionKey,
-    startedAt: rep.startedAt,
-    finishedAt: rep.finishedAt,
-    mode: rep.mode,
-    modeLabel: rep.modeLabel,
-    executor: rep.executor,
-    envId: rep.envId,
-    envName: rep.envName,
-    scenarioName: rep.scenarioName,
-    iterations: rep.iterations,
-    dataRowCount: rep.dataRowCount,
-    dataDigest: rep.dataDigest,
-    apiVersions: rep.apiVersions,
-    interfaceVersion: rep.interfaceVersion,
-    planDigest: rep.planDigest,
-    total: rep.total,
-    executed: rep.executed,
-    passed: rep.passed,
-    failed: rep.failed,
-    errors: rep.errors,
-    skipped: rep.skipped,
-    cancelled: rep.cancelled,
-    notRun: rep.notRun,
-    simulated: rep.simulated,
-    stopped: rep.stopped,
-    haltedBy: rep.haltedBy,
-    selected: rep.selected,
-    assertStop: rep.assertStop,
-    results: rep.rows,
+      durationMs: Math.max(0, Date.parse(rep.finishedAt) - Date.parse(rep.startedAt)),
+      stopped: !!rep.stopped,
+      haltedBy: rep.haltedBy,
+      counts: {
+        total: rep.total, executed: rep.executed, passed: rep.passed, failed: rep.failed,
+        errors: rep.errors, skipped: rep.skipped, cancelled: rep.cancelled, notRun: rep.notRun,
+        simulated: rep.simulated,
+      },
+      rows: rep.rows.map((r) => ({
+        stepId: r.stepId, apiId: r.apiId, name: r.name, method: r.method, outcome: r.outcome,
+        status: r.status, elapsed: r.elapsed, dataRow: r.dataRow, dataRowId: r.dataRowId,
+        iteration: r.iteration, attempt: r.attempt, error: r.error,
+        assertPass: r.assertions.filter((a) => a.pass).length, assertTotal: r.assertions.length,
+      })),
+    })
+  },
+}
+const {
+  running, runningTotal, runningContext, liveRows, feedback, traces, runSummary, paused, resume,
+  reports, activeReportId, lastReport, rows,
+  debugRun, requestRun, stopRun,
+  rerunDataRows, rerunSelected, rerunRow, rerunFailed, rerunFailedDataRows, activeFailedRows,
+} = useCollectionRunner(runnerDeps)
+
+/* ---------------- 测试集（P1·10/18）：命名保存的集合运行计划 ---------------- */
+/** 测试集 / 运行历史的作用域键（在线项目按上下文，本地按集合，切换时重新加载） */
+const historyScopeKey = computed(() =>
+  scope
+    ? 'online:' + (source.onlineContextKey.value || scope)
+    : 'local:' + (source.workspaceActiveCollectionId.value || source.workspaceRoot.value || 'default'),
+)
+const testSetStore = createTestSets(historyScopeKey.value)
+watch(historyScopeKey, (k) => testSetStore.reload(k))
+/** 命名测试数据集（P1·20）：同一作用域；编辑器经 ui.openModal 打开 */
+const testDataStore = createTestData(historyScopeKey.value)
+watch(historyScopeKey, (k) => testDataStore.reload(k))
+
+/** 当前选中的测试集；空串表示「未保存的选择」 */
+const currentSetId = ref('')
+const planDirty = ref(false)
+const planMenuOpen = ref(false)
+const metaOpen = ref(false)
+const renameOpen = ref(false)
+const renameDraft = ref('')
+const currentSet = computed(() => (currentSetId.value ? testSetStore.get(currentSetId.value) : undefined))
+const planName = computed(() => currentSet.value?.name ?? '未保存的选择')
+
+/** 应用测试集期间不标记脏状态 */
+let applyingSet = false
+watch(
+  [selected, iterations, concurrency, assertStop, allowWriteOps, keepBodies, retry, keepVars, caseBindings],
+  () => {
+    if (!applyingSet && currentSetId.value) planDirty.value = true
+  },
+)
+
+function snapshotSettings() {
+  return {
+    iterations: iterCount.value,
+    concurrency: Math.min(8, Math.max(1, Number(concurrency.value) || 1)),
+    assertStop: assertStop.value,
+    allowWriteOps: allowWriteOps.value,
+    keepBodies: keepBodies.value,
   }
-  project.downloadFile(
-    `specferry-run-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.json`,
-    JSON.stringify(payload, null, 2),
+}
+
+/** 载入测试集 / 套件：按稳定 ID 恢复勾选与运行设置（已删除的接口自动跳过） */
+function applySet(s: TestSet): void {
+  applyingSet = true
+  const ids = new Set(
+    isSuite(s) ? (s.members ?? []).flatMap((mid) => testSetStore.get(mid)?.steps ?? []) : s.steps,
   )
+  selected.value = new Set(apis.items.map((x, i) => (x.id && ids.has(x.id) ? i : -1)).filter((i) => i >= 0))
+  if (isSuite(s)) suiteMembers.value = [...(s.members ?? [])]
+  iterations.value = s.settings.iterations || 1
+  concurrency.value = Math.min(8, Math.max(1, Number(s.settings.concurrency) || 1))
+  assertStop.value = !!s.settings.assertStop
+  allowWriteOps.value = !!s.settings.allowWriteOps
+  keepBodies.value = s.settings.keepBodies !== false
+  caseBindings.value = { ...s.cases }
+  currentSetId.value = s.id
+  planDirty.value = false
+  planMenuOpen.value = false
+  applyingSet = false
+  const total = isSuite(s) ? (s.members ?? []).length : s.steps.length
+  const used = selected.value.size
+  const dropped = total - used
+  ui.toast(`已载入${isSuite(s) ? '套件' : '测试集'}「${s.name}」${dropped > 0 ? `（${dropped} 个接口已不在集合中，自动跳过）` : ''}`)
+}
+
+function savePlan(): void {
+  if (runKind.value !== 'collection') return
+  const existing = currentSet.value
+  // 套件：保存成员顺序与运行设置
+  if (existing && isSuite(existing)) {
+    if (!suiteMembers.value.length) {
+      ui.toast('请先添加套件成员')
+      return
+    }
+    testSetStore.upsert({ ...existing, members: [...suiteMembers.value], settings: snapshotSettings(), cases: { ...caseBindings.value } })
+    planDirty.value = false
+    ui.toast(`已更新套件「${existing.name}」（${suiteMembers.value.length} 个成员）`)
+    return
+  }
+  const steps = planSteps.value.map((s) => s.apiId)
+  if (!steps.length) {
+    ui.toast('请先勾选要保存的接口')
+    return
+  }
+  const set: TestSet = existing
+    ? { ...existing, steps, settings: snapshotSettings(), cases: { ...caseBindings.value } }
+    : {
+        id: newTestSetId(),
+        name: `测试集 ${testSetStore.sets.value.length + 1}`,
+        steps,
+        meta: {},
+        settings: snapshotSettings(),
+        cases: { ...caseBindings.value },
+        updatedAt: '',
+      }
+  testSetStore.upsert(set)
+  currentSetId.value = set.id
+  planDirty.value = false
+  ui.toast(existing ? `已更新测试集「${set.name}」（${steps.length} 个接口）` : `已保存测试集「${set.name}」，可在菜单里重命名`)
+}
+
+function renamePlan(): void {
+  const s = currentSet.value
+  const name = renameDraft.value.trim()
+  renameOpen.value = false
+  if (!s || !name || name === s.name) return
+  testSetStore.upsert({ ...s, name })
+  ui.toast('已重命名')
+}
+
+function copyPlan(): void {
+  const s = currentSet.value
+  if (!s) return
+  const copy: TestSet = {
+    ...s,
+    id: newTestSetId(),
+    name: s.name + ' 副本',
+    meta: s.meta ? { ...s.meta, tags: [...(s.meta.tags ?? [])] } : {},
+    steps: [...s.steps],
+    members: s.members ? [...s.members] : undefined,
+    updatedAt: '',
+  }
+  testSetStore.upsert(copy)
+  planMenuOpen.value = false
+  applySet(copy)
+}
+
+function deletePlan(): void {
+  const s = currentSet.value
+  if (!s) return
+  if (!window.confirm(`删除测试集「${s.name}」？接口与运行记录不受影响。`)) return
+  testSetStore.remove(s.id)
+  currentSetId.value = ''
+  planDirty.value = false
+  planMenuOpen.value = false
+  ui.toast('已删除测试集')
+}
+
+function exportPlan(): void {
+  const s = currentSet.value
+  if (!s) return
+  project.downloadFile(`specferry-testset-${s.name}-${new Date().toISOString().slice(0, 10)}.json`, testSetExportPayload(s))
+  ui.toast('已导出测试集 JSON，可在其他人的本机导入使用')
+}
+
+function setMetaPriority(p: TestPriority): void {
+  const s = currentSet.value
+  if (!s) return
+  const meta = { ...s.meta, priority: s.meta?.priority === p ? '' : p }
+  testSetStore.upsert({ ...s, meta })
+}
+
+function updateMetaTags(v: string): void {
+  const s = currentSet.value
+  if (!s) return
+  testSetStore.upsert({ ...s, meta: { ...s.meta, tags: v.split(/[,，\s]+/).filter(Boolean) } })
+}
+
+function updateMetaDesc(v: string): void {
+  const s = currentSet.value
+  if (!s) return
+  testSetStore.upsert({ ...s, meta: { ...s.meta, description: v } })
+}
+
+/* ---------------- 测试套件（P1·19）：多个测试集按顺序合并运行 ---------------- */
+/** 套件成员的编辑草稿（仅套件模式下使用） */
+const suiteMembers = ref<string[]>([])
+const suiteAddOpen = ref(false)
+const suiteGenPrio = ref<'P0' | 'P1' | 'P2'>('P0')
+const activeKind = computed<'set' | 'suite'>(() => (isSuite(currentSet.value) ? 'suite' : 'set'))
+
+/** 套件的合并步骤：按成员草稿顺序拼接，重复出现的接口加序号后缀保证 key 唯一 */
+const suitePlanSteps = computed<PlanStep[]>(() => {
+  if (!suiteMembers.value.length) return []
+  const out: PlanStep[] = []
+  const seen = new Map<string, number>()
+  for (const mid of suiteMembers.value) {
+    const ms = testSetStore.get(mid)
+    if (!ms) continue
+    const ids = new Set(ms.steps)
+    apis.items.forEach((x, i) => {
+      if (!x.id || !ids.has(x.id)) return
+      const n = (seen.get(x.id) ?? 0) + 1
+      seen.set(x.id, n)
+      out.push({
+        key: 'col-' + x.id + (n > 1 ? '#' + n : ''),
+        stepNo: out.length + 1,
+        stepIndex: out.length,
+        idx: i,
+        apiId: x.id,
+        name: x.name,
+        method: x.m,
+        wireMethod: wireMethod(x.m, apis.cfgAt(i).transport),
+        label: '',
+        groupLabel: ms.name,
+      })
+    })
+  }
+  return out
+})
+
+/** 套件分组（stepId → 成员名），传给 StepResultTable 插分组头 */
+const stepGroups = computed<Record<string, string> | undefined>(() => {
+  if (activeKind.value !== 'suite') return undefined
+  const m: Record<string, string> = {}
+  for (const s of suitePlanSteps.value) if (s.groupLabel) m[s.key] = s.groupLabel
+  return Object.keys(m).length ? m : undefined
+})
+
+const suiteMemberName = (id: string): string => testSetStore.get(id)?.name ?? '（已删除的测试集）'
+/** 套件按成员草稿判断能否保存；测试集按当前步骤数 */
+const canSavePlan = computed(() => (activeKind.value === 'suite' ? suiteMembers.value.length > 0 : planSteps.value.length > 0))
+const suiteMemberCount = (id: string): number => testSetStore.get(id)?.steps.length ?? 0
+const suiteCandidates = computed(() =>
+  testSetStore.sets.value.filter((s) => !isSuite(s) && !suiteMembers.value.includes(s.id)),
+)
+
+function newSuite(): void {
+  const s: TestSet = {
+    id: newTestSetId(),
+    name: `套件 ${testSetStore.sets.value.filter((x) => isSuite(x)).length + 1}`,
+    kind: 'suite',
+    steps: [],
+    members: [],
+    meta: {},
+    settings: snapshotSettings(),
+    updatedAt: '',
+  }
+  testSetStore.upsert(s)
+  applySet(s)
+  ui.toast('已新建套件：添加测试集成员后运行')
+}
+
+function addSuiteMember(id: string): void {
+  if (!suiteMembers.value.includes(id)) suiteMembers.value.push(id)
+  suiteAddOpen.value = false
+  planDirty.value = true
+}
+
+function removeSuiteMember(id: string): void {
+  suiteMembers.value = suiteMembers.value.filter((x) => x !== id)
+  planDirty.value = true
+}
+
+function moveSuiteMember(id: string, d: number): void {
+  const i = suiteMembers.value.indexOf(id)
+  const j = i + d
+  if (i < 0 || j < 0 || j >= suiteMembers.value.length) return
+  suiteMembers.value.splice(i, 1)
+  suiteMembers.value.splice(j, 0, id)
+  planDirty.value = true
+}
+
+/** 按优先级一键生成：把该优先级的全部测试集按列表顺序加入 */
+function genSuiteByPrio(): void {
+  const add = testSetStore.sets.value.filter(
+    (s) => !isSuite(s) && s.meta?.priority === suiteGenPrio.value && !suiteMembers.value.includes(s.id),
+  )
+  suiteMembers.value.push(...add.map((s) => s.id))
+  suiteAddOpen.value = false
+  if (suiteMembers.value.length) planDirty.value = true
+  ui.toast(add.length ? `已加入 ${add.length} 个 ${suiteGenPrio.value} 测试集` : `没有可加入的 ${suiteGenPrio.value} 测试集`)
+}
+
+/** 认证步骤候选（当前计划的全部接口） */
+const authStepOptions = computed(() =>
+  planSteps.value.filter((s) => s.idx >= 0).map((s) => ({ id: s.apiId, label: s.method + ' ' + s.name })),
+)
+function onAuthStepChange(v: { apiId: string; path: string; varName: string } | null): void {
+  apis.setRunAuthStep(v)
+}
+
+/* ---------------- 命名测试数据集（P1·20） ---------------- */
+const selectedDsId = ref('')
+const dsEnvOptions = computed(() => project.envs.map((e) => ({ id: e.id, name: e.name })))
+const selectedDs = computed(() => (selectedDsId.value ? testDataStore.get(selectedDsId.value) : undefined))
+
+/** 载入命名数据集到数据面板（分环境配置取当前环境的那份） */
+function applyNamedDataset(id: string): void {
+  selectedDsId.value = id
+  const d = selectedDs.value
+  if (!d) return
+  const envId = project.envs[project.envIndex ?? 0]?.id
+  const rows = datasetRowsFor(d, envId)
+  dataFileName.value = d.name
+  dataHeaders.value = [...d.variables]
+  dataRows.value = rows.map((r) => ({
+    id: newDataRowId(),
+    values: Object.fromEntries(d.variables.map((v, i) => [v, r[i] ?? ''])),
+  }))
+  selectedDataRows.value = new Set(rows.map((_, i) => i))
+  dataError.value = ''
+  pasteText.value = ''
+  ui.toast(`已载入数据集「${d.name}」：${rows.length} 行`)
+}
+
+function openDatasetEditor(id?: string): void {
+  const base = id ? testDataStore.get(id) : undefined
+  const draft: TestDataset = base
+    ? (JSON.parse(JSON.stringify(base)) as TestDataset)
+    : { id: newTestDataId(), name: '未命名数据', variables: ['var1', 'var2'], secret: [false, false], rows: [['', '']], byEnv: {}, updatedAt: '' }
+  ui.openModal('测试数据', TestDataEditor, {
+    draft,
+    envOptions: dsEnvOptions.value,
+    onSave: (patch: TestDataset) => {
+      testDataStore.upsert(JSON.parse(JSON.stringify(patch)) as TestDataset)
+      ui.closeModal()
+      // 正在使用该数据集时重新载入最新数据
+      if (selectedDsId.value === patch.id) applyNamedDataset(patch.id)
+    },
+    onClose: () => ui.closeModal(),
+  })
+}
+
+/* ---------------- 用例绑定（P1·21） ---------------- */
+/** 接口 → 已保存用例名列表（供目录徽标、「有用例」筛选与绑定弹层） */
+const caseNames = computed<Record<string, string[]>>(() => {
+  const out: Record<string, string[]> = {}
+  for (const x of apis.items) {
+    if (!x.id) continue
+    const names = readChecks(apis.checksKey(x)).cases.map((c) => c.name)
+    if (names.length) out[x.id] = names
+  }
+  return out
+})
+
+function bindCase(apiId: string, name: string | null): void {
+  const next = { ...caseBindings.value }
+  if (name) next[apiId] = name
+  else delete next[apiId]
+  caseBindings.value = next
+  planDirty.value = true
+}
+
+/** Cookie 管理（P1·22）：查看 / 清空桌面端本地 Cookie 容器 */
+function openCookieManager(): void {
+  ui.openModal('Cookie 管理', CookieManager, { onClose: () => ui.closeModal() })
+}
+
+/* ---------------- 运行栏 / 步骤结果表（P0 组件接线） ---------------- */
+import RunBar from './RunBar.vue'
+import CasePicker from './CasePicker.vue'
+import StepResultTable from './StepResultTable.vue'
+import RunDetailDrawer from './RunDetailDrawer.vue'
+
+/** 执行方式变更（RunBar 下拉；保留 D03 支持表校验） */
+function setExecMode(v: string): void {
+  if (EXEC_MODES.includes(v as ExecMode)) apis.setExecMode(v as ExecMode)
+}
+
+/** 集合级认证摘要（运行栏「认证」chip 显示；真实生效链在发送时按接口 → 目录 → 集合解析） */
+const collectionAuthType = computed(() => (apis.collection.auth || '').trim() || '无需认证')
+const collectionAuthSource = computed(() =>
+  collectionAuthType.value === '无需认证' ? '集合默认（无需认证）' : '集合配置',
+)
+/** 本次运行是否指定了临时认证（运行结束后由运行器清除） */
+const authOverrideType = computed(() => apis.runAuthOverride?.type ?? null)
+function onAuthChange(ov: { type: string; token?: string; cfg?: Record<string, unknown> } | null): void {
+  apis.setRunAuthOverride(ov as never)
+}
+
+/** 运行中实时进度（RunBar 同一位置显示） */
+const runProgress = computed(() => {
+  if (!running.value) return null
+  return {
+    done: liveRows.value.length,
+    total: runningTotal.value,
+    passed: liveRows.value.filter((r) => r.outcome === 'passed').length,
+    failed: liveRows.value.filter((r) => r.outcome === 'failed').length,
+    errors: liveRows.value.filter((r) => r.outcome === 'error').length,
+  }
+})
+
+/** 步骤结果表数据：运行中用实时行，结束后用报告行（含排序后的完整结果） */
+const tableRows = computed<RunRow[]>(() => (rows.value.length ? rows.value : liveRows.value))
+
+/** 详情抽屉（步骤即结果：点任意一行查看请求 / 断言 / 日志 / 响应正文） */
+const drawerRow = ref<RunRow | null>(null)
+function openStep(r: RunRow): void {
+  drawerRow.value = r
+}
+function rerunStep(r: RunRow): void {
+  if (r.dataRowId) rerunRow(r)
+  else rerunFailed()
+}
+function drawerRerun(r: RunRow): void {
+  drawerRow.value = null
+  rerunStep(r)
+}
+/** 新一轮运行开始时关闭详情抽屉（旧行对象已失效） */
+watch(running, (v) => {
+  if (v) drawerRow.value = null
+})
+
+/** 行归属标签（数据行 / 轮次 / 场景步骤 / 重试次数），报告与导出共用 */
+function rowDataTag(r: RunRow): string {
+  return rowDataTagOf(r, lastReport.value)
+}
+
+function exportJsonReport(): void {
+  const rep = lastReport.value
+  if (!rep) return
+  exportRunJson(rep, project.downloadFile)
   ui.toast('已导出 JSON 报告')
 }
 
-function xmlEscape(s: string): string {
-  return s
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&apos;')
-}
-
-function rowDataTag(r: RunRow): string {
-  const parts: string[] = []
-  if (r.dataRow !== undefined) parts.push(`数据行 ${r.dataRow + 1}`)
-  if (r.dataRowId) parts.push(`行ID ${r.dataRowId}`)
-  if ((lastReport.value?.iterations ?? 1) > 1) parts.push(`第 ${r.iteration + 1} 轮`)
-  if (lastReport.value?.scenarioName) parts.push(`步骤 ${r.stepIndex + 1}`)
-  if (r.stepLabel) parts.push(r.stepLabel)
-  if (r.attempt > 1) parts.push(`尝试 ${r.attempt}`)
-  return parts.join(' · ')
-}
-
-/** 导出 JUnit XML 报告（W06）：条件 / 来源写入 suite 属性与用例名；模拟结果不记为真实通过 */
 function exportJUnit(): void {
   const rep = lastReport.value
   if (!rep) return
-  const totalMs = rep.rows.reduce((a, r) => a + r.elapsed, 0)
-  const clsBase = xmlEscape(
-    [
-      rep.projectName || 'SpecFerry',
-      rep.modeLabel,
-      rep.envName || '未选择',
-      rep.executor,
-    ].join(' · '),
-  )
-  const cases = rep.rows
-    .map((r) => {
-      const tag = rowDataTag(r)
-      const name = xmlEscape(
-        `${r.method} ${r.name}${tag ? ' [' + tag + ']' : ''} · 来源 ${r.runId} · 数据行 ${r.dataRowId ?? '—'} · 尝试 ${r.attempt} · 环境 ${r.envName || '—'} · ${r.modeLabel}/${r.executor}`,
-      )
-      const time = (r.elapsed / 1000).toFixed(3)
-      if (r.outcome === 'passed') {
-        return `    <testcase classname="${clsBase}" name="${name}" time="${time}" />`
-      }
-      if (r.outcome === 'simulated') {
-        return `    <testcase classname="${clsBase}" name="${name}" time="${time}">\n      <skipped message="模拟执行（非真实通过）· 执行方式 ${xmlEscape(r.modeLabel)} / ${xmlEscape(r.executor)}" />\n    </testcase>`
-      }
-      if (r.outcome === 'skipped' || r.outcome === 'cancelled' || r.outcome === 'notRun') {
-        const reason =
-          r.outcome === 'skipped'
-            ? '跳过'
-            : r.outcome === 'cancelled'
-              ? '已取消（未执行）'
-              : '未执行（提前结束）'
-        return `    <testcase classname="${clsBase}" name="${name}" time="${time}">\n      <skipped message="${xmlEscape(reason + (r.error ? ' · ' + r.error : ''))}" />\n    </testcase>`
-      }
-      const prefix = r.outcome === 'error' ? '[错误] ' : r.simulated ? '[模拟执行] ' : ''
-      const msg = xmlEscape(
-        prefix + (r.error || r.scriptError || `status ${r.status} · 断言失败`),
-      )
-      const details = xmlEscape(
-        r.assertions
-          .map((a) => `${a.pass ? 'PASS' : 'FAIL'} ${a.name}${a.detail ? ' — ' + a.detail : ''}`)
-          .join('\n'),
-      )
-      const tagName = r.outcome === 'error' ? 'error' : 'failure'
-      return `    <testcase classname="${clsBase}" name="${name}" time="${time}">\n      <${tagName} message="${msg}">${details}</${tagName}>\n    </testcase>`
-    })
-    .join('\n')
-  const suiteName = xmlEscape(
-    `${rep.modeLabel}${rep.envName ? ' · ' + rep.envName : ''} · ${rep.executor} · ${rep.id}`,
-  )
-  const skippedTotal = rep.skipped + rep.cancelled + rep.notRun + rep.simulated
-  const suiteProps: Array<[string, string]> = [
-    ['runId', rep.runId],
-    ['originRunId', rep.originRunId],
-    ['sourceRunIds', rep.sourceRunIds.join(',')],
-    ['parentRunId', rep.parentRunId ?? ''],
-    ['linkedRunId', rep.linkedRunId ?? ''],
-    ['linkedReportId', rep.linkedReportId ?? ''],
-    ['conditionKey', rep.conditionKey],
-    ['configVersion', rep.configVersion || 'unknown'],
-    ['mode', rep.mode],
-    ['modeLabel', rep.modeLabel],
-    ['executor', rep.executor],
-    ['envId', rep.envId],
-    ['envName', rep.envName],
-    ['scenarioId', rep.scenarioId ?? ''],
-    ['scenarioName', rep.scenarioName ?? ''],
-    ['iterations', String(rep.iterations)],
-    ['dataRowCount', String(rep.dataRowCount)],
-    ['dataDigest', rep.dataDigest],
-    ['interfaceVersion', rep.interfaceVersion],
-    ['planDigest', rep.planDigest],
-    ['apiVersions', JSON.stringify(rep.apiVersions)],
-    ['selected', String(rep.selected)],
-    ['executed', String(rep.executed)],
-    ['passed', String(rep.passed)],
-    ['failed', String(rep.failed)],
-    ['errors', String(rep.errors)],
-    ['skipped', String(rep.skipped)],
-    ['cancelled', String(rep.cancelled)],
-    ['notRun', String(rep.notRun)],
-    ['simulated', String(rep.simulated)],
-    ['haltedBy', rep.haltedBy ?? ''],
-  ]
-  const propsXml = suiteProps
-    .map((entry) => {
-      const key = entry[0]
-      const value = entry[1]
-      return `      <property name="${xmlEscape(key)}" value="${xmlEscape(value)}" />`
-    })
-    .join('\n')
-  const xml = `<?xml version="1.0" encoding="UTF-8"?>\n<testsuites tests="${rep.total}" failures="${rep.failed}" errors="${rep.errors}" skipped="${skippedTotal}" time="${(totalMs / 1000).toFixed(3)}">\n  <testsuite name="${suiteName}" tests="${rep.total}" failures="${rep.failed}" errors="${rep.errors}" skipped="${skippedTotal}" time="${(totalMs / 1000).toFixed(3)}">\n    <properties>\n${propsXml}\n    </properties>\n${cases}\n  </testsuite>\n</testsuites>\n`
-  project.downloadFile(
-    `specferry-junit-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.xml`,
-    xml,
-  )
+  exportRunJunit(rep, project.downloadFile)
   ui.toast('已导出 JUnit 报告')
+}
+
+function exportCsvReport(): void {
+  const rep = lastReport.value
+  if (!rep) return
+  exportRunCsv(rep, project.downloadFile)
+  ui.toast('已导出 CSV 结果表')
+}
+
+function exportHtmlReport(): void {
+  const rep = lastReport.value
+  if (!rep) return
+  exportRunHtml(rep, project.downloadFile)
+  ui.toast('已导出 HTML 报告，可直接发给他人')
 }
 
 /* ---------------- Mock 服务（D07：HTTP Mock + Webhook 统一路由表） ---------------- */
@@ -1760,18 +1239,13 @@ function rowClass(r: RunRow): string {
     :running="running" :simulated="apis.execMode==='sim'" :can-run="session.permitted('runtest')"
     :completed="liveRows.length" :traces="traces" :summary="runSummary" :paused="paused" v-model:breaks="breaks"
     @debug="debugRun" @resume="resume" @run="requestRun()" @stop="stopRun" @settings="openRunner(0)" @history="openRunner(2)" />
+  <!-- 画布并入（P1·13）：画布模式下的返回入口 -->
+  <button v-if="canvasPage" type="button" class="btn canvasBack" @click="router.push({ path: '/test' })">
+    返回步骤列表
+  </button>
   <WorkbenchDialog v-if="!canvasPage || runnerOpen" :inline="!canvasPage" wide
     :title="project.view===2?'运行记录':'运行设置'" @close="runnerOpen=false">
   <article class="page" :class="{canvasRunner:canvasPage,runnerOpen:project.view===0}">
-    <Teleport v-if="hasOverview && runKind==='collection' && project.view===0" to="#runOverview">
-      <h2>本次运行 · {{ stepCount }}</h2>
-      <p v-if="!stepCount" class="sub">请在接口列表中勾选要运行的请求。</p>
-      <ol class="runSequence">
-        <li v-for="step in planSteps" :key="step.key">
-          <span class="method" :class="step.method">{{ step.method }}</span> {{ step.name }}
-        </li>
-      </ol>
-    </Teleport>
     <div class="spread pageHead" v-if="!canvasPage || project.view===0">
       <div class="pageHeadTitle">
         <h1>{{canvasPage?scenarios.active?.name:'自动化测试'}}</h1>
@@ -1779,22 +1253,8 @@ function rowClass(r: RunRow): string {
           <template v-if="!canvasPage">集合运行器 · 本地 Mock Server · </template>当前执行位置：{{ displayContext.modeLabel }} · 环境：{{ displayContext.envName }}
         </p>
       </div>
-      <div class="row" :class="{runActions:project.view===0 && session.permitted('runtest')}">
-        <span v-if="project.view===0" class="runSummary">
-          {{ runKind==='scenario' ? '场景 '+stepCount+' 步' : '已选 '+stepCount+'/'+runnable.length }} · {{ displayContext.envName }} · {{ displayContext.modeLabel }}
-        </span>
+      <div class="row" v-if="project.view === 1 && session.permitted('mock')">
         <button
-          v-if="project.view === 0 && session.permitted('runtest') && !running" 
-          class="btn primary"
-          :disabled="running || !dataCount"
-          title="确认运行信息后按顺序执行"
-          @click="requestRun()"
-        >
-          <AppIcon name="play" :size="16" />{{ running ? '运行中…' : runKind === 'scenario' ? '运行场景' : '运行集合' }}
-        </button>
-        <button v-if="running" class="btn" @click="stopRun">停止</button>
-        <button
-          v-if="project.view === 1 && session.permitted('mock')"
           class="btn"
           :class="{ primary: !mockStatus.running && !!desktop }"
           :disabled="mockBusy || !desktop"
@@ -1846,44 +1306,6 @@ function rowClass(r: RunRow): string {
             启动时固定：环境 {{ displayContext.envName }} · 方式 {{ displayContext.modeLabel }}
           </span>
         </div>
-        <div class="row" style="margin-top: 8px; gap: 12px; flex-wrap: wrap; align-items: center">
-          <label class="row" style="gap: 4px">
-            <span class="sub" style="margin: 0">执行方式</span>
-            <select
-              class="field compactField"
-              :value="apis.execMode"
-              :disabled="running"
-              title="模式 × 协议统一支持表：不可用的执行模式对当前计划协议禁用并说明原因"
-              @change="onExecModeChange"
-            >
-              <option
-                v-for="opt in execModeOptions"
-                :key="opt.mode"
-                :value="opt.mode"
-                :disabled="!opt.supported && opt.mode !== apis.execMode"
-                :title="opt.reason"
-              >
-                {{ opt.label }}{{ opt.supported ? '' : '（协议不支持）' }}
-              </option>
-            </select>
-          </label>
-          <label class="row" style="gap: 4px">
-            <input v-model.number="iterations" class="field compactField" type="number" min="1" step="1" :disabled="running" style="width: 64px" />
-            <span class="sub" style="margin: 0">迭代次数</span>
-          </label>
-          <label class="row" style="gap: 4px">
-            <input v-model.number="concurrency" class="field compactField" type="number" min="1" max="8" step="1" :disabled="running" style="width: 64px" />
-            <span class="sub" style="margin: 0">并发度（默认 1 顺序）</span>
-          </label>
-          <label class="row" style="gap: 4px">
-            <input v-model="assertStop" type="checkbox" :disabled="running" />
-            <span class="sub" style="margin: 0">断言失败后立即停止（默认继续执行其余步骤）</span>
-          </label>
-          <label class="row" style="gap: 4px">
-            <input v-model="allowWriteOps" type="checkbox" :disabled="running" />
-            <span class="sub" style="margin: 0">允许执行写操作（POST / PUT / PATCH / DELETE，默认不勾选）</span>
-          </label>
-        </div>
         <div v-if="planProtocolIssues.length" class="notice failcard" style="margin-top: 8px">
           <b>当前执行模式「{{ execLabel }}」不支持计划中的 {{ planProtocolIssues.length }} 个步骤：</b>
           <div v-for="(it, i) in planProtocolIssues" :key="i" class="mute">
@@ -1891,46 +1313,194 @@ function rowClass(r: RunRow): string {
           </div>
         </div>
         <div v-else-if="planWriteSteps.length && !allowWriteOps" class="notice" style="margin-top: 8px">
-          计划包含 {{ planWriteSteps.length }} 个写操作：默认不执行，请先勾选「允许执行写操作」。
+          计划包含 {{ planWriteSteps.length }} 个写操作：默认不执行，请先在运行栏勾选「允许执行写操作」。
         </div>
         <div v-if="apis.execMode === 'sim'" class="notice" style="margin-top: 8px">
           模拟执行：只走执行层模拟器，零真实网络 / IPC 调用；结果在报告与导出中标记为模拟通过，不记为真实通过。
         </div>
       </div>
 
-      <!-- 集合选择 -->
-      <div v-if="runKind === 'collection'" class="panel">
+      <!-- 测试集（P1·10/18）：保存 / 载入命名计划，带优先级与标签 -->
+      <div v-if="runKind === 'collection' && !canvasPage" class="panel planBar">
+        <div class="spread" style="flex-wrap: wrap; gap: 8px">
+          <div class="row" style="gap: 6px; flex-wrap: wrap">
+            <span class="planWrap">
+              <button type="button" class="btn small" :title="currentSet?.meta?.description || '选择或保存测试集'" @click="planMenuOpen = !planMenuOpen">
+                {{ planName }}<template v-if="planDirty"> ·</template> ▾
+              </button>
+              <div v-if="planMenuOpen" class="planMenu">
+                <button type="button" class="mi" :class="{ on: !currentSetId }" @click="currentSetId = ''; planDirty = false; planMenuOpen = false">
+                  未保存的选择
+                </button>
+                <button
+                  v-for="s in testSetStore.sets.value"
+                  :key="s.id"
+                  type="button"
+                  class="mi"
+                  :class="{ on: s.id === currentSetId }"
+                  :title="s.meta?.description || s.name"
+                  @click="applySet(s)"
+                >
+                  <span v-if="s.meta?.priority" class="prio" :class="s.meta.priority">{{ s.meta.priority }}</span>
+                  <span v-if="isSuite(s)" class="tag">套件</span>
+                  {{ s.name }}
+                  <small>{{ isSuite(s) ? (s.members?.length ?? 0) + ' 个成员' : s.steps.length + ' 步' }}</small>
+                </button>
+                <div class="miSep"></div>
+                <button type="button" class="mi" @click="newSuite">＋ 新建套件（多个测试集合并运行）</button>
+              </div>
+            </span>
+            <button v-if="currentSet" type="button" class="btn small" :class="{ primary: planDirty }" :disabled="planDirty && !canSavePlan" @click="savePlan()">
+              {{ planDirty ? '保存修改' : '已保存' }}
+            </button>
+            <button v-else type="button" class="btn small primary" :disabled="!planSteps.length" title="把当前勾选与运行设置保存为命名测试集" @click="savePlan()">
+              保存为测试集
+            </button>
+            <template v-if="currentSet">
+              <button type="button" class="btn small" @click="metaOpen = !metaOpen">
+                <span v-if="currentSet.meta?.priority" class="prio" :class="currentSet.meta.priority">{{ currentSet.meta.priority }}</span>
+                <template v-if="currentSet.meta?.tags?.length">{{ currentSet.meta.tags.map((t) => '#' + t).join(' ') }}</template>
+                <template v-else>计划信息</template>
+              </button>
+              <div v-if="metaOpen" class="planMenu metaPanel">
+                <div class="miHead">优先级（再点一次取消）</div>
+                <div class="row" style="gap: 4px; padding: 0 10px 4px">
+                  <button v-for="p in ['P0', 'P1', 'P2', 'P3']" :key="p" type="button" class="btn small prioBtn" :class="{ primary: currentSet.meta?.priority === p }" @click="setMetaPriority(p as TestPriority)">
+                    {{ p }}
+                  </button>
+                </div>
+                <label class="metaRow">标签<input :value="(currentSet.meta?.tags ?? []).join(', ')" placeholder="回归, 冒烟" @change="updateMetaTags(($event.target as HTMLInputElement).value)" /></label>
+                <label class="metaRow">说明<input :value="currentSet.meta?.description ?? ''" placeholder="这个测试集验证什么、什么时候跑" @change="updateMetaDesc(($event.target as HTMLInputElement).value)" /></label>
+              </div>
+            </template>
+          </div>
+          <div v-if="currentSet" class="row" style="gap: 4px">
+            <template v-if="renameOpen">
+              <input v-model="renameDraft" class="field compactField" style="width: 160px" placeholder="新名称" @keyup.enter="renamePlan" />
+              <button type="button" class="btn small primary" @click="renamePlan">确定</button>
+            </template>
+            <button v-else type="button" class="link" @click="renameDraft = currentSet.name; renameOpen = true">重命名</button>
+            <button type="button" class="link" @click="copyPlan">复制</button>
+            <button type="button" class="link" @click="exportPlan">导出 JSON</button>
+            <button type="button" class="link" style="color: var(--red)" @click="deletePlan">删除</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 运行栏（P0·02：环境 / 方式 / 迭代 / 并发 / 认证 / 运行一行集中；运行中变为进度与停止） -->
+      <RunBar
+        :running="running"
+        :can-run="session.permitted('runtest') && !!dataCount"
+        :run-kind="runKind"
+        :exec-mode="apis.execMode"
+        :mode-options="execModeOptions"
+        v-model:iterations="iterations"
+        v-model:concurrency="concurrency"
+        v-model:assert-stop="assertStop"
+        v-model:allow-write="allowWriteOps"
+        v-model:keep-bodies="keepBodies"
+        v-model:keep-vars="keepVars"
+        v-model:retry="retry"
+        v-model:cookie-isolated="cookieIsolated"
+        :progress="runProgress"
+        :auth-type="collectionAuthType"
+        :auth-source="collectionAuthSource"
+        :auth-override-type="authOverrideType"
+        :auth-step="apis.runAuthStep ?? null"
+        :auth-step-options="authStepOptions"
+        :online="!!scope"
+        :selected-count="stepCount"
+        :total-runnable="runnable.length"
+        :env-name="displayContext.envName"
+        :mode-label="displayContext.modeLabel"
+        @update:exec-mode="setExecMode"
+        @auth-change="onAuthChange"
+        @auth-step-change="onAuthStepChange"
+        @open-cookies="openCookieManager"
+        @open-collection-settings="router.push('/collection')"
+        @run="requestRun()"
+        @stop="stopRun"
+      />
+
+      <!-- 接口目录（P0·01：分组三态勾选树 + 搜索筛选，替代平铺列表；套件模式下换成成员管理） -->
+      <div v-if="runKind === 'collection' && activeKind === 'set'" class="panel">
         <div class="spread">
           <strong>选择要运行的接口</strong>
-          <span class="row">
-            <button class="link" :disabled="running" @click="selectAll">全选</button>
-            <button class="link" :disabled="running" @click="selectNone">清空</button>
+          <span class="sub">按列表顺序执行，共享运行变量（脚本 <code>setRun</code> / 提取变量可跨步骤传递）。</span>
+        </div>
+        <CasePicker
+          :apis="apis"
+          :running="running"
+          :selected="selected"
+          :case-names="caseNames"
+          :bindings="caseBindings"
+          @update:selected="selected = $event"
+          @open="onOpen"
+          @bind="bindCase"
+        />
+      </div>
+
+      <!-- 套件成员（P1·19）：按顺序依次运行，成员用各自的接口清单与断言 -->
+      <div v-else-if="activeKind === 'suite'" class="panel">
+        <div class="spread" style="flex-wrap: wrap; gap: 8px">
+          <strong>套件成员（按顺序依次运行）</strong>
+          <span class="planWrap">
+            <button type="button" class="btn small" :disabled="!suiteCandidates.length" @click="suiteAddOpen = !suiteAddOpen">添加成员</button>
+            <div v-if="suiteAddOpen" class="planMenu">
+              <button
+                v-for="s in suiteCandidates"
+                :key="s.id"
+                type="button"
+                class="mi"
+                @click="addSuiteMember(s.id)"
+              >
+                <span v-if="s.meta?.priority" class="prio" :class="s.meta.priority">{{ s.meta.priority }}</span>
+                {{ s.name }}
+                <small>{{ s.steps.length }} 步</small>
+              </button>
+              <div class="miSep"></div>
+              <div class="row" style="padding: 2px 10px; gap: 6px">
+                <select v-model="suiteGenPrio" class="field compactField" style="width: 76px" aria-label="按优先级生成">
+                  <option value="P0">P0</option>
+                  <option value="P1">P1</option>
+                  <option value="P2">P2</option>
+                </select>
+                <button type="button" class="btn small" @click="genSuiteByPrio">按优先级生成</button>
+              </div>
+            </div>
           </span>
         </div>
-        <p class="sub">
-          按列表顺序执行，共享运行变量（脚本 <code>setRun</code> / 提取变量可跨步骤传递）。
-        </p>
-        <div v-if="!runnable.length" class="notice">当前集合没有可运行的 HTTP / SSE 接口</div>
-        <div v-for="{ x, i } in runnable" :key="i" class="runItem">
-          <input
-            type="checkbox"
-            :checked="selected.has(i)"
-            :disabled="running"
-            @change="toggleSel(i)"
-          />
-          <span class="method" :class="x.m">{{ methodLabel(x.m) }}</span>
-          <button type="button" class="link" @click="onOpen(i)">{{ x.name }}</button>
-          <span class="grow"></span>
-          <span v-if="x.examples?.length" class="tag">示例 {{ x.examples.length }}</span>
-          <span v-if="x.assertRules?.length" class="tag">规则 {{ x.assertRules.length }}</span>
-          <span v-if="(x.pre || x.post || x.assert)?.trim()" class="tag">脚本</span>
+        <div v-if="!suiteMembers.length" class="notice" style="margin-top: 8px">
+          还没有成员。添加测试集，或按优先级一键生成；也可以先去勾选接口保存为测试集。
         </div>
+        <div v-else class="tablebox" style="margin-top: 8px; max-height: 320px">
+          <table>
+            <thead>
+              <tr><th style="width: 40px">#</th><th>成员</th><th style="width: 110px">规模</th><th style="width: 140px"></th></tr>
+            </thead>
+            <tbody>
+              <tr v-for="(mid, mi) in suiteMembers" :key="mid">
+                <td class="mute">{{ mi + 1 }}</td>
+                <td>{{ suiteMemberName(mid) }}</td>
+                <td class="mute">{{ suiteMemberCount(mid) }} 步</td>
+                <td>
+                  <button type="button" class="link" :disabled="mi === 0" @click="moveSuiteMember(mid, -1)">上移</button>
+                  <button type="button" class="link" :disabled="mi === suiteMembers.length - 1" @click="moveSuiteMember(mid, 1)">下移</button>
+                  <button type="button" class="link" style="color: var(--red)" @click="removeSuiteMember(mid)">移除</button>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="sub" style="margin-top: 8px">
+          套件共用环境与执行方式，成员按顺序依次运行、互不并发；结果按成员分组，合成一份报告。
+        </p>
       </div>
 
       <!-- 场景步骤 -->
       <div v-else class="panel">
         <div class="spread">
-          <button v-if="!canvasPage" class="btn" :disabled="running" @click="router.push('/canvas')">接口画布</button>
+          <button v-if="!canvasPage" class="btn" :disabled="running" @click="router.push({ path: '/test', query: { edit: 'canvas' } })">流程画布</button>
           <label v-else-if="scenarios.active" class="row">间隔 (ms)
             <input type="number" min="0" class="field compactField" :value="scenarios.active.intervalMs"
               @change="scenarios.updateScenario(scenarios.active.id,{intervalMs:Number(($event.target as HTMLInputElement).value)})" />
@@ -1968,6 +1538,23 @@ function rowClass(r: RunRow): string {
               清除数据文件
             </button>
           </span>
+        </div>
+        <!-- 命名数据集（P1·20）：保存在本机，可分环境配置；点「管理」打开编辑器 -->
+        <div class="row" style="margin-top: 8px; gap: 8px; flex-wrap: wrap">
+          <span class="sub">命名数据集</span>
+          <select
+            class="field compactField"
+            :value="selectedDsId"
+            aria-label="选择数据集"
+            :disabled="running"
+            @change="($event.target as HTMLSelectElement).value ? applyNamedDataset(($event.target as HTMLSelectElement).value) : (selectedDsId = '')"
+          >
+            <option value="">不使用命名数据集</option>
+            <option v-for="d in testDataStore.datasets.value" :key="d.id" :value="d.id">
+              {{ d.name }} · {{ (d.byEnv && Object.keys(d.byEnv).length ? '分环境 · ' : '') + datasetRowsFor(d, project.envs[project.envIndex ?? 0]?.id).length + ' 行' }}
+            </option>
+          </select>
+          <button type="button" class="btn small" :disabled="running" @click="openDatasetEditor(selectedDsId || undefined)">管理数据集</button>
         </div>
         <div class="row" style="margin-top: 8px; gap: 8px; flex-wrap: wrap">
           <input type="file" accept=".csv,.json,text/csv,application/json" :disabled="running" @change="onDataFile" />
@@ -2068,14 +1655,50 @@ function rowClass(r: RunRow): string {
         </p>
       </div>
 
-      <div v-if="liveRows.length && running" class="panel">
-        <strong>运行中… 已完成 {{ liveRows.length }} / {{ runningTotal }} 项</strong>
-        <span class="mute">
-          · 通过 {{ liveRows.filter((r) => r.outcome === 'passed').length }} / 模拟通过
-          {{ liveRows.filter((r) => r.outcome === 'simulated').length }} / 失败
-          {{ liveRows.filter((r) => r.outcome === 'failed' || r.outcome === 'error').length }}
-        </span>
-      </div>
+      <!-- 结果区（P0·03/04：一张表既是步骤也是结果；运行结束留在本页，不再跳转页签） -->
+      <template v-if="tableRows.length || running">
+        <div class="panel">
+          <div class="spread" style="flex-wrap: wrap; gap: 8px">
+            <div class="row" style="flex-wrap: wrap">
+              <button
+                v-if="!running && activeFailedRows().length"
+                class="btn small"
+                title="仅重跑失败步骤（精确到迭代 / 数据行 / 步骤）；复核后新建关联报告，保留原结果"
+                @click="rerunFailed"
+              >
+                仅重跑失败步骤（{{ activeFailedRows().length }}）
+              </button>
+              <button
+                v-if="!running && dataRows.length && selectedDataRows.size"
+                class="btn small"
+                @click="rerunSelected"
+              >
+                重跑选中数据行（{{ selectedDataRows.size }}）
+              </button>
+              <button class="btn small" :disabled="!lastReport" @click="exportJsonReport">导出 JSON</button>
+              <button class="btn small" :disabled="!lastReport" @click="exportJUnit">导出 JUnit</button>
+              <button class="btn small" :disabled="!lastReport" title="一行一个请求的结果表（CSV）" @click="exportCsvReport">导出 CSV</button>
+              <button class="btn small" :disabled="!lastReport" title="自包含 HTML 报告，可直接发给他人" @click="exportHtmlReport">导出 HTML</button>
+              <button class="btn small" :disabled="!lastReport" @click="project.view = 2">查看报告</button>
+            </div>
+            <span v-if="lastReport" class="sub">
+              {{ lastReport.passed }} 通过 / {{ lastReport.failed }} 失败 / {{ lastReport.errors }} 错误
+              <template v-if="lastReport.simulated"> / {{ lastReport.simulated }} 模拟通过</template>
+              <template v-if="lastReport.notRun"> / {{ lastReport.notRun }} 未执行</template>
+            </span>
+          </div>
+        </div>
+        <StepResultTable
+          :steps="planSteps"
+          :rows="tableRows"
+          :running="running"
+          :running-total="runningTotal"
+          :step-groups="stepGroups"
+          @open-row="openStep"
+          @rerun-row="rerunRow"
+          @rerun-step="rerunStep"
+        />
+      </template>
     </template>
 
     <!-- Mock 服务（D07：HTTP Mock + Webhook 统一路由表） -->
@@ -2188,6 +1811,9 @@ function rowClass(r: RunRow): string {
         已恢复上次运行记录（仅存于本机浏览器，关闭标签页后自动清除）。
         <button type="button" class="link" @click="clearSavedState">清除保存的记录</button>
       </div>
+
+      <!-- P1·11/12：本机运行历史（IndexedDB 最近 50 次）+ 趋势 + 两次对比 -->
+      <RunHistoryView v-if="!canvasPage" :scope-key="historyScopeKey" />
       <template v-if="lastReport">
         <div class="panel">
           <div class="spread">
@@ -2253,6 +1879,8 @@ function rowClass(r: RunRow): string {
               </button>
               <button class="btn small" @click="exportJsonReport">导出 JSON</button>
               <button class="btn small" @click="exportJUnit">导出 JUnit</button>
+              <button class="btn small" title="一行一个请求的结果表（CSV）" @click="exportCsvReport">导出 CSV</button>
+              <button class="btn small" title="自包含 HTML 报告，可直接发给他人" @click="exportHtmlReport">导出 HTML</button>
             </div>
           </div>
           <p class="sub">
@@ -2425,16 +2053,66 @@ function rowClass(r: RunRow): string {
         </div>
       </template>
       <div v-else-if="project.runCount" class="notice">
-        历史累计运行 {{ project.runCount }} 次；本次会话暂无详细结果，请到「集合运行」重新执行。
+        历史累计运行 {{ project.runCount }} 次；本次会话暂无详细结果，请到「测试」重新执行。
       </div>
-      <div v-else class="notice">暂无运行记录，请到「集合运行」执行一次集合。</div>
+      <div v-else class="notice">暂无运行记录，请到「测试」执行一次集合。</div>
     </template>
+
+    <!-- 详情抽屉（P0·05）：点任意结果行查看请求 / 断言 / 脚本日志 / 响应正文 -->
+    <RunDetailDrawer
+      :open="!!drawerRow"
+      :row="drawerRow"
+      @close="drawerRow = null"
+      @rerun="drawerRerun"
+      @open-api="openFromReport"
+    />
   </article>
   </WorkbenchDialog>
 </template>
 <style scoped>
 .page.canvasRunner {padding:0;border:0;margin:0;max-width:none;width:100%}
 .page.canvasRunner .pageHead h1{font-size:18px;overflow-wrap:anywhere}
+.canvasBack { position: fixed; top: 12px; right: 14px; z-index: 10; }
+/* 运行栏的运行动作在窄屏固定到底部，保证可见可点（F-03 同口径） */
+@media (max-width: 760px) {
+  .runnerOpen :deep(.runActions) {
+    position: fixed; inset: auto 0 0; z-index: 5; background: var(--bg); border-top: 1px solid var(--line);
+    display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: nowrap;
+    padding: 10px 14px calc(10px + env(safe-area-inset-bottom)); width: 100%;
+  }
+  .runnerOpen :deep(.runActions) .btn { flex: none; width: auto; min-height: 40px; }
+  .runnerOpen { padding-bottom: calc(100px + env(safe-area-inset-bottom)); }
+}
+
+/* 计划栏（P1·10/18） */
+.planWrap { position: relative; display: inline-flex; }
+.planMenu {
+  position: absolute; top: calc(100% + 6px); left: 0; min-width: 260px; z-index: 30;
+  background: var(--bg); border: 1px solid var(--edge); border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18); padding: 6px;
+  max-height: 320px; overflow: auto;
+}
+.planMenu .mi {
+  display: flex; align-items: center; gap: 6px; width: 100%; min-height: 30px;
+  padding: 0 10px; border-radius: 6px; font-size: 13px; text-align: left;
+}
+.planMenu .mi:hover { background: var(--hover); }
+.planMenu .mi.on { background: var(--light); color: var(--accent); font-weight: 600; }
+.planMenu .mi small { margin-left: auto; color: var(--faint); font-size: 11px; }
+.miSep { height: 1px; background: var(--line); margin: 5px 4px; }
+.metaPanel { min-width: 300px; padding: 8px 0; }
+.miHead { font-size: 11px; color: var(--faint); padding: 4px 10px; font-weight: 600; }
+.metaRow { display: flex; align-items: center; gap: 8px; padding: 4px 10px; font-size: 13px; color: var(--muted); }
+.metaRow input { flex: 1; height: 30px; border: 1px solid var(--edge); border-radius: 7px; padding: 0 8px; font-size: 12px; }
+.prio {
+  display: inline-grid; place-items: center; min-width: 24px; height: 17px; padding: 0 5px;
+  border-radius: 4px; font-size: 11px; font-weight: 700;
+}
+.prio.P0 { background: #fde9ed; color: var(--red); }
+.prio.P1 { background: #fdf1e3; color: var(--amber); }
+.prio.P2 { background: var(--light); color: var(--accent); }
+.prio.P3 { background: var(--hover); color: var(--muted); }
+.prioBtn { min-width: 38px; }
 </style>
 
 <style scoped>

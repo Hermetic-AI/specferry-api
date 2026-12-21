@@ -3,6 +3,7 @@ package io.specferry.apps.server.security;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.specferry.apps.server.api.ApiError;
 import io.specferry.apps.server.api.DocShareController;
+import io.specferry.apps.server.api.ExternalAuthController;
 import io.specferry.apps.server.auth.AuthController;
 import io.specferry.apps.server.auth.AuthSessionRegistry;
 import io.specferry.apps.server.auth.SessionLifecycleFilter;
@@ -54,6 +55,11 @@ public class SecurityConfig {
     static final String SWAGGER_UI_HTML = "/swagger-ui.html";
     static final String API_DOCS = "/v3/api-docs/**";
 
+    /** 第三方登录入口（docs/25 §4.3）：POST 登录免 CSRF，start/callback 是 GET，均匿名可访问。 */
+    static final org.springframework.security.web.util.matcher.RequestMatcher EXTERNAL_LOGIN =
+            PathPatternRequestMatcher.withDefaults().matcher(HttpMethod.POST,
+                    ExternalAuthController.PATH_PROVIDER_LOGIN);
+
     /** 统一 JSON 错误响应类型：显式声明 UTF-8，避免客户端按默认编码误解中文消息。 */
     private static final String JSON_UTF8 = "application/json;charset=UTF-8";
 
@@ -84,11 +90,15 @@ public class SecurityConfig {
                 .csrf(csrf -> csrf
                         .csrfTokenRepository(csrfTokenRepository)
                         .csrfTokenRequestHandler(new CsrfTokenRequestAttributeHandler())
-                        .ignoringRequestMatchers(HEALTH, AuthController.PATH_REGISTER, AuthController.PATH_LOGIN, AuthController.PATH_BOOTSTRAP))
+                        .ignoringRequestMatchers(HEALTH, AuthController.PATH_REGISTER, AuthController.PATH_LOGIN,
+                                AuthController.PATH_BOOTSTRAP)
+                        .ignoringRequestMatchers(EXTERNAL_LOGIN))
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers(publicShare).permitAll()
                         .requestMatchers(HEALTH, MetaController.PATH,
                                 AuthController.PATH_REGISTER, AuthController.PATH_LOGIN, AuthController.PATH_BOOTSTRAP,
+                                ExternalAuthController.PATH_PROVIDER_LOGIN, ExternalAuthController.PATH_PROVIDER_START,
+                                ExternalAuthController.PATH_PROVIDER_CALLBACK,
                                 SWAGGER_DOCS, SWAGGER_UI, SWAGGER_UI_HTML, API_DOCS).permitAll()
                         .anyRequest().authenticated())
                 .sessionManagement(session -> session

@@ -12,6 +12,9 @@ import { useActions } from '@/composables/useActions'
 import { useSession } from '@/stores/session'
 import { fallbackSlug, nameSlug } from '@/utils/managementSlug'
 import ShareImpact from '@/views/docs/ShareImpact.vue'
+import SpaceMembersTable from '@/components/domain/members/SpaceMembersTable.vue'
+import SpaceMemberDialog from '@/components/domain/members/SpaceMemberDialog.vue'
+import type { RoleOption } from '@/components/domain/members/memberView'
 
 import AppIcon from '@/components/icons/AppIcon.vue'
 import { useRouter } from 'vue-router'
@@ -88,7 +91,16 @@ function spaceName(s: ManagedSpace) {
 }
 const name = ref('')
 const slug = ref('')
-const role = ref('developer')
+/** 两字段成员表单：空间角色（'' = 普通成员）与空间内项目角色（'' = 不授予）。 */
+const spaceRole = ref('')
+const projectRole = ref('')
+/** 角色下拉选项（来自 /workspaces/{id}/roles）；加载失败时回退内置两项，界面只显示 label。 */
+const spaceRoleOptions = ref<RoleOption[]>([])
+const projectRoleOptions = ref<RoleOption[]>([])
+const BUILTIN_SPACE_ROLES: RoleOption[] = [
+  { code: 'developer', label: '开发者' },
+  { code: 'admin', label: '管理员' },
+]
 let auto = ''
 let edited = false
 const details = computed(() =>
@@ -115,9 +127,9 @@ const hint = computed(() => {
     case '移除成员':
       return '将撤销该成员在本空间和下属项目的全部角色，并使其现有登录失效。'
     case '修改角色':
-      return '将替换该成员全部空间角色，保留单独授予的项目角色。切换为开发者后，该成员需重新登录。'
+      return '将替换该成员的空间角色与空间内项目角色，保留单独授予的项目专属角色。调整后该成员需重新登录。'
     case '添加成员':
-      return '使用已注册的平台用户名。空间角色适用于该空间内全部项目。'
+      return '使用已注册的平台用户名。「空间角色」管这个空间，「空间内项目角色」决定能否进入这个空间里的项目。'
     case '新建项目':
       return '选择开始方式，创建后即可邀请成员一起调试。'
     case '新建空间':
@@ -139,12 +151,30 @@ function message(e: unknown) {
   if (info.status === 404) return '管理接口不可用，请确认服务端已更新并重启。'
   return info.errors?.map((x) => x.message).join('；') || info.message
 }
+/** 拉取本空间的角色清单，拆成两个下拉的选项；失败时空间角色回退内置两项。 */
+async function loadRoleOptions(id: string) {
+  try {
+    const roles = await api.roles(id)
+    spaceRoleOptions.value = roles
+      .filter((r) => r.kind === 'SPACE')
+      .map((r) => ({ code: r.code, label: r.displayName }))
+    projectRoleOptions.value = roles
+      .filter((r) => r.kind === 'PROJECT' && !r.projectId)
+      .map((r) => ({ code: r.code, label: r.displayName }))
+  } catch {
+    spaceRoleOptions.value = BUILTIN_SPACE_ROLES
+    projectRoleOptions.value = []
+  }
+  if (!spaceRoleOptions.value.length) spaceRoleOptions.value = BUILTIN_SPACE_ROLES
+}
 async function readTab() {
   projects.value = []
   members.value = []
   if (space.value?.state !== 'ACTIVE') return
-  if (tab.value === '空间成员') members.value = await api.members(selected.value)
-  else if (tab.value !== '空间设置') projects.value = await api.projects(selected.value)
+  if (tab.value === '空间成员') {
+    members.value = await api.members(selected.value)
+    await loadRoleOptions(selected.value)
+  } else if (tab.value !== '空间设置') projects.value = await api.projects(selected.value)
 }
 async function reload() {
   spaces.value = await api.list()
@@ -220,13 +250,19 @@ function menu(event: MouseEvent, target: ManagedSpace, p?: ManagedProject) {
     },
   })
 }
-function start(next: Action, p?: ManagedProject, m?: SpaceMember) {
+async function start(next: Action, p?: ManagedProject, m?: SpaceMember) {
   error.value = notice.value = ''
   projectKind.value = 'blank'
   action.value = next
   project.value = p
   member.value = m
-  role.value = m?.role === 'admin' ? 'admin' : 'developer'
+  // 两字段初值：修改时取成员当前值；添加时项目角色默认第一个可用选项（通常是开发者）。
+  spaceRole.value = m?.spaceRole ?? ''
+  projectRole.value = m?.projectRole ?? ''
+  if (next === '添加成员' || next === '修改角色') {
+    await loadRoleOptions(selected.value)
+    if (!m && !projectRole.value) projectRole.value = projectRoleOptions.value[0]?.code ?? ''
+  }
   const record = next === '编辑空间' ? space.value : next === '编辑项目' ? p : undefined
   name.value = record?.displayName || ''
   edited = !!record
@@ -235,6 +271,16 @@ function start(next: Action, p?: ManagedProject, m?: SpaceMember) {
 }
 function generate(event: Event) {
   if (!edited) slug.value = nameSlug((event.target as HTMLInputElement).value, auto)
+}
+function changeSpaceMemberRole(m: SpaceMember, roles: { spaceRole: string | null; projectRole: string | null }) {
+  start('修改角色', undefined, m).then(() => {
+    // 行内下拉直接调整：预填本次选择，确认后提交两字段
+    spaceRole.value = roles.spaceRole ?? ''
+    projectRole.value = roles.projectRole ?? ''
+  })
+}
+function removeSpaceMember(m: SpaceMember) {
+  start('移除成员', undefined, m)
 }
 function enter() {
   run(session.canOpen('api') ? 'go:api' : 'go:settings')
@@ -329,10 +375,17 @@ async function save() {
         tab.value = '项目'
         break
       case '添加成员':
-        await api.addMember(id, name.value.trim(), role.value)
+        await api.addMember(id, {
+          username: name.value.trim(),
+          spaceRole: spaceRole.value || null,
+          projectRole: projectRole.value || null,
+        })
         break
       case '修改角色':
-        await api.changeRole(id, member.value!.userId, role.value)
+        await api.changeRole(id, member.value!.userId, {
+          spaceRole: spaceRole.value || null,
+          projectRole: projectRole.value || null,
+        })
         break
       case '移除成员':
         await api.removeMember(id, member.value!.userId)
@@ -521,18 +574,15 @@ async function save() {
             required
             autocomplete="off"
         /></label>
-        <label v-if="action === '添加成员'"
-          >平台用户名<input v-model="name" required maxlength="160" autocomplete="off"
-        /></label>
-        <label v-if="roleForm"
-          >空间角色<select v-model="role">
-            <option value="developer">开发者</option>
-            <option value="admin">管理员</option>
-          </select></label
-        >
-        <p v-if="roleForm && role === 'admin'" class="dangerText">
-          管理员可管理空间、成员和全部项目。
-        </p>
+        <SpaceMemberDialog
+          v-if="roleForm"
+          v-model:username="name"
+          v-model:space-role="spaceRole"
+          v-model:project-role="projectRole"
+          :mode="action === '添加成员' ? 'add' : 'change'"
+          :space-role-options="spaceRoleOptions"
+          :project-role-options="projectRoleOptions"
+        />
         <div class="actions">
           <button type="button" class="btn" @click="cancel">取消</button>
           <button
@@ -577,33 +627,15 @@ async function save() {
             </div>
           </template>
           <template v-else-if="tab === '空间成员'">
-            <div class="bar">
-              <span>{{ members.length }} 位成员</span
-              ><button class="btn primary" @click="start('添加成员')">＋ 添加成员</button>
-            </div>
-            <div class="results">
-              <div v-for="m in members" :key="m.userId" class="record">
-                <div>
-                  <strong>{{ m.displayName }}</strong> {{ m.userId === account ? '（我）' : ''
-                  }}<small
-                    >{{ m.username || m.displayName }} ·
-                    {{
-                      m.role === 'admin'
-                        ? '管理员'
-                        : m.role === 'developer'
-                          ? '开发者'
-                          : m.role === 'readonly'
-                            ? '只读'
-                            : m.role || '仅项目角色'
-                    }}</small
-                  >
-                </div>
-                <template v-if="m.userId !== account">
-                  <button class="link" @click="start('修改角色', undefined, m)">修改角色</button>
-                  <button class="dangerText" @click="start('移除成员', undefined, m)">移除</button>
-                </template>
-              </div>
-            </div>
+            <SpaceMembersTable
+              :members="members"
+              :current-user-id="account"
+              :space-role-options="spaceRoleOptions"
+              :project-role-options="projectRoleOptions"
+              @add="start('添加成员')"
+              @change-roles="changeSpaceMemberRole"
+              @remove="removeSpaceMember"
+            />
           </template>
           <template v-else>
             <div class="bar">
@@ -772,11 +804,6 @@ async function save() {
   border-color: var(--accent);
   color: var(--accent);
   font-weight: 600;
-}
-.results {
-  max-height: 42dvh;
-  overflow: auto;
-  margin-top: 10px;
 }
 .record {
   padding: 14px 2px;

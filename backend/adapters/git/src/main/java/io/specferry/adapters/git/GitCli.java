@@ -23,7 +23,8 @@ import java.util.stream.Stream;
  *
  * <p>以 {@link ProcessBuilder} 参数数组调用系统 git：每条命令在独立工作目录（仓库根）下执行、
  * 各自带独立超时，超时即终止进程并抛 {@link GitCommandException}。本类只覆盖本地命令
- * （status / rev-parse / add / commit / merge --ff-only / worktree），P0 不含 pull / fetch / push
+ * （status / rev-parse / add / commit / merge --ff-only / worktree，外加首次绑定用的
+ * init 与 config --local），P0 不含 pull / fetch / push
  * 等网络命令，也不做凭据管理——凭据复用操作系统凭据管理器（docs/00 ADR-006）。
  *
  * <p>职责边界（docs/01 §3）：仓库路径由调用方确认为用户确认的可信目录；未知来源仓库应由调用方
@@ -97,9 +98,26 @@ public class GitCli {
     private static final String SUBCOMMAND_REV_PARSE = "rev-parse";
     private static final String SUBCOMMAND_STATUS = "status";
     private static final String SUBCOMMAND_WORKTREE = "worktree";
+    private static final String SUBCOMMAND_INIT = "init";
+    private static final String SUBCOMMAND_CONFIG = "config";
+
+    /** {@code git config} 的作用域选项：写入只落在当前仓库的本地配置。 */
+    private static final String FLAG_LOCAL = "--local";
+
+    private static final String CONFIG_KEY_USER_NAME = "user.name";
+    private static final String CONFIG_KEY_USER_EMAIL = "user.email";
+
+    /** 首次绑定自动初始化身份时的缺省提交者名称（bind 命令与同步引擎的共享约定）。 */
+    public static final String DEFAULT_IDENTITY_NAME = "SpecFerry Agent";
+
+    /** 首次绑定自动初始化身份时的缺省提交者邮箱。 */
+    public static final String DEFAULT_IDENTITY_EMAIL = "agent@local";
 
     /** {@code rev-parse --verify --quiet} 在 ref 无法解析（典型：尚无提交的空仓库）时的退出码。 */
     private static final int EXIT_CODE_UNRESOLVED_REF = 1;
+
+    /** {@code git config <key>} 在键未设置时的退出码。 */
+    private static final int EXIT_CODE_UNSET_CONFIG = 1;
 
     /** 读取子进程输出的后台线程名前缀（守护线程，随 JVM 退出）。 */
     private static final String READER_THREAD_PREFIX = "specferry-git-reader-";
@@ -280,6 +298,69 @@ public class GitCli {
     public String revParse(String commitish) {
         String ref = requireSafeCommitish(commitish);
         return run(argv(SUBCOMMAND_REV_PARSE, FLAG_VERIFY, ref + COMMIT_OBJECT_SUFFIX)).stdout().strip();
+    }
+
+    /**
+     * 初始化仓库：{@code git init}。
+     *
+     * <p>幂等：目录已是仓库时 git 输出「Reinitialized existing Git repository」并以 0 退出，
+     * 不改动既有配置与历史。是否需要调用（目录无 {@code .git} 时）由调用方判断。
+     *
+     * <p>共享约定：{@code bind} 命令与同步引擎在「本地目录尚不是 Git 仓库」时先调用本方法，
+     * 随后调用 {@link #ensureLocalIdentity()} 保证缺省提交者身份，再做首次提交。
+     */
+    public void init() {
+        run(argv(SUBCOMMAND_INIT));
+    }
+
+    /**
+     * 把路径从 Git 索引中移除但保留工作区文件（{@code git rm -r --cached -- <path>}）。
+     *
+     * <p>用于落实 docs/01 §3「.specferry/local/ 全部忽略」：本机绑定游标曾被提交进历史时，
+     * 候选提交以本方法解除跟踪并配合 .gitignore，文件保留在磁盘、不再进入后续提交。
+     * path 由调用方传固定字面量（如 {@code .specferry}），不接受用户输入。
+     *
+     * <p>幂等：路径本来未被跟踪时（git 以 exit=128「did not match any」拒绝）静默返回。
+     */
+    public void untrackPath(String path) {
+        try {
+            run(argv("rm", "-r", "--cached", "--quiet", "--", path));
+        } catch (GitCommandException e) {
+            if (!String.valueOf(e.getMessage()).contains("did not match")) {
+                throw e;
+            }
+        }
+    }
+
+    /**
+     * 保证仓库存在提交者身份：{@code user.name} / {@code user.email} 任一在全局与本地配置都
+     * 缺省时，以 {@code git config --local} 写入 {@link #DEFAULT_IDENTITY_NAME} 与
+     * {@link #DEFAULT_IDENTITY_EMAIL}。
+     *
+     * <p>只写 {@code --local}（当前仓库的 {@code .git/config}），绝不改写全局或系统配置；
+     * 已有任一作用域提供身份时不覆盖用户既有配置。读取用合并视图（{@code git config <key>}），
+     * 键未设置按退出码 1 识别（{@link #EXIT_CODE_UNSET_CONFIG}）。
+     */
+    public void ensureLocalIdentity() {
+        if (isConfigUnset(CONFIG_KEY_USER_NAME)) {
+            run(argv(SUBCOMMAND_CONFIG, FLAG_LOCAL, CONFIG_KEY_USER_NAME, DEFAULT_IDENTITY_NAME));
+        }
+        if (isConfigUnset(CONFIG_KEY_USER_EMAIL)) {
+            run(argv(SUBCOMMAND_CONFIG, FLAG_LOCAL, CONFIG_KEY_USER_EMAIL, DEFAULT_IDENTITY_EMAIL));
+        }
+    }
+
+    /** 键在合并视图中是否未设置：退出码 1 或输出空白都视为未设置；其他非零退出码按命令失败抛出。 */
+    private boolean isConfigUnset(String key) {
+        List<String> argv = argv(SUBCOMMAND_CONFIG, key);
+        GitResult result = execute(argv);
+        if (result.exitCode() == EXIT_CODE_UNSET_CONFIG) {
+            return true;
+        }
+        if (result.exitCode() != 0) {
+            throw GitCommandException.nonZeroExit(argv, result.exitCode(), result.stderr());
+        }
+        return result.stdout().strip().isEmpty();
     }
 
     /**

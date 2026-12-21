@@ -56,7 +56,7 @@ class DocReleasePaginationTest {
                 new SpecFerryProperties.Limits(10_000L, 2000, 1_000_000L, 10_000, 3));
         service = new DocServiceImpl(provider(docStore), provider(userDirectory), guardProvider, properties);
         when(userDirectory.requireByUsername(PRINCIPAL))
-                .thenReturn(new UserDirectory.UserRecord(USER_ID, "Alice"));
+                .thenReturn(new UserDirectory.UserRecord(USER_ID, "Alice", false));
         DocSite site = new DocSite(SITE_ID, PROJECT_ID, "team-docs", "MEMBERS", null, 2);
         when(docStore.findSite(SITE_ID)).thenReturn(Optional.of(site));
         List<DocRelease> releases = IntStream.rangeClosed(1, 5)

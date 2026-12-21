@@ -24,16 +24,18 @@ for (const shell of ['web', 'desk']) {
     const canvas = page.locator(shell === 'web' ? '.webnav' : '#rail').getByRole('button',{name:'接口画布',exact:true})
     await expect(canvas).toBeVisible()
     await canvas.click()
-    await expect(page).toHaveURL(/\/canvas$/)
+    // 画布已并入测试页（P1·13）：导航到 /test?edit=canvas，画布工作台照常可用
+    await expect(page).toHaveURL(/\/test\?edit=canvas/)
     await expect(page.locator('.wb-stage')).toBeVisible()
     await expect(page.locator('#top').getByRole('button', { name: '文档管理', exact: true })).toBeVisible()
     await expect(page.getByRole('button',{name:'空间与项目',exact:true})).toBeVisible()
     for (const [name, path] of Object.entries(destinations)) {
+      const urlPattern = path === 'canvas' ? '/test\\?edit=canvas$' : '/' + path + '$'
       await trigger.click()
       await expect(menu.locator('.groups button')).toHaveCount(8)
       await expect(menu.getByRole('group', { name: '数据源上下文' })).toHaveCount(0)
       await menu.getByRole('button', { name, exact: true }).click()
-      await expect(page).toHaveURL(new RegExp('/' + path + '$'))
+      await expect(page).toHaveURL(new RegExp(urlPattern))
       await expect(menu).toBeHidden()
     }
     await expect(page.locator('#side')).toHaveCount(0)

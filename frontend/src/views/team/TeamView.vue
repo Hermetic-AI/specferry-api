@@ -10,9 +10,13 @@ import AppIcon from '@/components/icons/AppIcon.vue'
 import STable from '@/components/data/STable.vue'
 import PlatformErrorBox from '@/components/feedback/PlatformErrorBox.vue'
 import ConfirmDialog from '@/components/domain/ConfirmDialog.vue'
+import ProjectMembersTable from '@/components/domain/members/ProjectMembersTable.vue'
+import RoleMatrix from '@/components/domain/members/RoleMatrix.vue'
 import InviteModal from './InviteModal.vue'
 import { IS_DEMO, ROLE_MATRIX } from '@/mocks/project'
 import {
+  auditActionLabel,
+  permissionLabel,
   roleLabel,
   type AuditEventView,
   type ProjectMemberView,
@@ -20,7 +24,8 @@ import {
 
 /**
  * 团队与权限页：
- * - 在线模式：真实项目成员管理（列表/邀请/改角色/移除）、角色聚合与成员有效权限、审计日志分页过滤与
+ * - 在线模式：真实项目成员管理（列表/邀请/改角色/移除，成员表使用共享的 ProjectMembersTable，
+ *   角色聚合使用共享的 RoleMatrix）、审计日志分页过滤与
  *   当前页本机导出；严格按 platform capabilities（member.manage / audit.read）区分管理员与只读成员能力，
  *   无权限不发请求、不显示演示数据；服务端 404/405/501 明确提示「服务端尚未提供该接口」。
  * - 非在线演示模式：保留演示成员/角色矩阵/演示日志，但全部明确标注「演示」，不假装真实管理成功。
@@ -33,12 +38,6 @@ const session = useSession()
 const platform = usePlatform()
 const team = useTeam()
 const query = ref('')
-function memberName(m: ProjectMemberView) {
-  return m.displayName?.replace(/[?？�]/g, '').trim() ? m.displayName : m.username
-}
-const filteredMembers = computed(() => team.members.filter(m =>
-  [memberName(m), m.username, ...memberRoleTags(m)].join(' ').toLowerCase().includes(query.value.trim().toLowerCase())
-))
 const ui = useUi()
 
 const online = computed(() => platform.isOnline)
@@ -164,41 +163,6 @@ const myRoles = computed(() => {
   const member = team.members.find(m => isSelf(m.userId))
   return [...new Set((member?.roles ?? team.ownPermissions?.grants ?? []).map(r => roleLabel(r.roleCode)))]
 })
-const roleSummaries = computed(() => {
-  const map = new Map<string, { roleCode: string; members: string[]; scopes: Set<string> }>()
-  for (const member of team.members) {
-    for (const role of member.roles ?? []) {
-      const code = role.roleCode
-      if (!code) continue
-      let item = map.get(code)
-      if (!item) {
-        item = { roleCode: code, members: [], scopes: new Set<string>() }
-        map.set(code, item)
-      }
-      item.members.push(member.displayName || member.username)
-      item.scopes.add(role.scope === 'workspace' ? '空间' : role.scope === 'project' ? '项目' : role.scope)
-    }
-  }
-  return [...map.values()]
-    .map((x) => ({
-      roleCode: x.roleCode,
-      label: roleLabel(x.roleCode),
-      memberCount: x.members.length,
-      members: x.members,
-      scopes: [...x.scopes],
-    }))
-    .sort((a, b) => a.roleCode.localeCompare(b.roleCode))
-})
-
-function memberRoleTags(member: ProjectMemberView): string[] {
-  const roles = member.roles ?? []
-  if (!roles.length) return ['无项目角色（可能仅空间级）']
-  return roles.map((r) => {
-    const scope = r.scope === 'project' ? '项目' : r.scope === 'workspace' ? '空间' : r.scope
-    const exp = r.expiresAt ? ` 至 ${new Date(r.expiresAt).toLocaleDateString()}` : ''
-    return `${scope}${roleLabel(r.roleCode)}${exp}`
-  })
-}
 
 /* ---------------- 在线：审计查询 ---------------- */
 
@@ -425,14 +389,15 @@ function onConnect(): void {
               成员状态：{{ team.ownPermissions.state }} · 有效动作 {{ team.ownPermissions.actions.length }} 个
             </div>
             <div class="row" style="flex-wrap: wrap; margin-top: 6px">
-              <span v-for="a in team.ownPermissions.actions" :key="a" class="tag mono">{{ a }}</span>
+              <span v-for="a in team.ownPermissions.actions" :key="a" class="tag">{{ permissionLabel(a) }}</span>
               <span v-if="!team.ownPermissions.actions.length" class="sub">无有效动作</span>
             </div>
             <div v-if="team.ownPermissions.grants.length" class="sub" style="margin-top: 8px">
               授权来源：
-              <div v-for="(g, i) in team.ownPermissions.grants" :key="i" class="mono">
-                {{ g.roleCode }} · {{ g.scopeType }}/{{ g.scopeId }} ·
-                动作 {{ g.action }}
+              <div v-for="(g, i) in team.ownPermissions.grants" :key="i">
+                {{ roleLabel(g.roleCode) }} ·
+                {{ g.scopeType === 'project' ? '项目' : g.scopeType === 'workspace' ? '空间' : '其他范围' }} ·
+                {{ permissionLabel(g.action) }}
                 <template v-if="g.expiresAt"> · 到期 {{ formatTime(g.expiresAt) }}</template>
               </div>
             </div>
@@ -446,120 +411,24 @@ function onConnect(): void {
             当前账号没有成员管理权限（需要 member.manage）：服务端不会返回项目成员列表，本页不显示演示数据。
             如需添加已有账号、调整角色或移除成员，请联系项目管理员授予权限；上方仅展示你的本人有效权限与授权来源。
           </div>
-          <div v-else class="panel">
-            <div class="spread">
-              <div class="row">
-                <AppIcon name="users" :size="18" /><strong>项目成员（{{ team.members.length }}）</strong>
-              </div>
-              <input v-model="query" type="search" class="field member-search" placeholder="搜索姓名、账号或角色" aria-label="搜索项目成员" />
-              <button class="btn" type="button" :disabled="team.membersLoading" @click="team.loadMembers(true)">
-                <AppIcon name="refresh-cw" :size="14" />刷新
-              </button>
-            </div>
-            <div v-if="team.membersLoading" class="sub" style="margin-top: 6px">正在读取成员列表…</div>
-            <div v-else-if="team.membersUnsupported" class="notice" style="margin-top: 6px">
-              服务端尚未提供该接口（项目成员列表）。
-              <div v-if="team.membersError" class="sub mono">
-                {{ team.membersError.code }} · {{ team.membersError.message }}
-              </div>
-            </div>
-            <PlatformErrorBox v-else-if="team.membersError" :info="team.membersError" />
-            <div v-else-if="!team.members.length" class="notice" style="margin-top: 6px">
-              当前项目暂无成员记录，或服务端返回空列表。
-            </div>
-            <p v-else-if="!filteredMembers.length" class="sub">没有匹配的成员，请修改搜索条件。</p>
-            <STable v-else cls="members" :heads="['成员', '角色', '有效权限', '操作']">
-              <tr v-for="m in filteredMembers" :key="m.userId">
-                <td>
-                  <div class="row">
-                    <span class="avatar">{{ memberName(m).slice(0,1).toUpperCase() }}</span>
-                    <div>
-                      <strong>{{ memberName(m) }}</strong>
-                      <span v-if="isSelf(m.userId)" class="self">本人</span>
-                      <div class="sub"><span v-if="memberName(m) !== m.username">@{{ m.username }} · </span>
-                        <span :class="{ activeMember: m.state === 'ACTIVE' }">{{ m.state === 'ACTIVE' ? '正常' : m.state === 'DISABLED' ? '已停用' : m.state }}</span>
-                      </div>
-                    </div>
-                  </div>
-                </td>
-                <td>
-                  <div class="row" style="flex-wrap: wrap">
-                    <span v-for="(r, i) in memberRoleTags(m)" :key="i" class="tag">{{ r }}</span>
-                  </div>
-                </td>
-                <td>
-                  <details v-if="m.permissions?.length">
-                    <summary>{{ m.permissions.length }} 项权限</summary>
-                    <div class="sub permission-list">{{ m.permissions.join('、') }}</div>
-                  </details>
-                  <span v-else class="sub">暂无权限</span>
-                </td>
-                <td>
-                  <div class="row">
-                    <button
-                      class="btn"
-                      type="button"
-                      :disabled="team.mutationBusy"
-                      @click="openRole(m)"
-                    >
-                      调整角色
-                    </button>
-                    <button
-                      class="btn"
-                      type="button"
-                      :disabled="team.mutationBusy || isSelf(m.userId)"
-                      :title="isSelf(m.userId) ? '不能在当前会话移除自己' : '移除项目角色绑定'"
-                      @click="confirmRemove(m)"
-                    >
-                      移除
-                    </button>
-                  </div>
-                </td>
-              </tr>
-            </STable>
-          </div>
+          <ProjectMembersTable
+            v-else
+            v-model:query="query"
+            :members="team.members"
+            :loading="team.membersLoading"
+            :unsupported="team.membersUnsupported"
+            :error="team.membersError"
+            :busy="team.mutationBusy"
+            :current-user-id="platform.user?.userId"
+            @refresh="team.loadMembers(true)"
+            @role="openRole"
+            @remove="confirmRemove"
+          />
         </template>
 
         <!-- 角色与权限（在线聚合，服务端当前无角色定义列表接口） -->
         <template v-else-if="tab === 1">
-          <div class="notice">
-            服务端当前未提供「角色定义清单」接口；以下角色标签与权限由项目成员当前生效角色 / 有效权限聚合而来，
-            角色编码与作用域以服务端授权结果为准。
-          </div>
-          <div v-if="!team.canManageMembers" class="notice">
-            需要 member.manage 权限才能查看项目成员角色汇总；上方展示你的本人有效权限。
-          </div>
-          <template v-else>
-            <h2>项目角色分布</h2>
-            <STable v-if="roleSummaries.length" :heads="['角色编码', '显示名', '作用域', '成员数', '成员']">
-              <tr v-for="r in roleSummaries" :key="r.roleCode">
-                <td class="mono">{{ r.roleCode }}</td>
-                <td>{{ r.label }}</td>
-                <td>{{ r.scopes.join('、') }}</td>
-                <td>{{ r.memberCount }}</td>
-                <td>{{ r.members.join('、') }}</td>
-              </tr>
-            </STable>
-            <div v-else class="notice">暂无角色绑定数据（可能成员列表未加载或为空）。</div>
-            <h2>成员有效权限</h2>
-            <STable v-if="team.members.length" :heads="['成员', '当前角色', '有效动作']">
-              <tr v-for="m in team.members" :key="m.userId">
-                <td>
-                  {{ m.displayName || m.username }}
-                  <span class="sub mono">（{{ m.username }}）</span>
-                </td>
-                <td>
-                  <span v-for="(r, i) in memberRoleTags(m)" :key="i" class="tag" style="margin-right: 4px">{{ r }}</span>
-                </td>
-                <td>
-                  <div class="sub mono" style="word-break: break-all">
-                    {{ (m.permissions || []).join(', ') || '—' }}
-                  </div>
-                </td>
-              </tr>
-            </STable>
-            <div v-else class="notice">暂无成员有效权限数据。</div>
-          </template>
+          <RoleMatrix :members="team.members" :can-manage="team.canManageMembers" />
         </template>
 
         <!-- 审计日志 -->
@@ -681,14 +550,14 @@ function onConnect(): void {
                     <div>{{ actorLabel(item.actorId) }}</div>
                     <div class="sub mono">{{ item.actorId }}</div>
                   </td>
-                  <td class="mono">{{ item.action }}</td>
+                  <td>{{ auditActionLabel(item.action) }}</td>
                   <td>
                     <div>{{ item.resourceType || '—' }}</div>
                     <div class="sub mono">{{ item.resourceId || '' }}</div>
                   </td>
                   <td>
-                    <span v-if="item.decision === 'ALLOW'" class="tag">ALLOW</span>
-                    <span v-else class="badge">{{ item.decision || '—' }}</span>
+                    <span v-if="item.decision === 'ALLOW'" class="tag">通过</span>
+                    <span v-else class="badge">拒绝</span>
                   </td>
                   <td class="mono">{{ item.reasonCode || '—' }}</td>
                   <td>
@@ -840,17 +709,3 @@ function onConnect(): void {
     </template>
   </article>
 </template>
-
-<style scoped>
-.member-search { width: min(240px, 45%); margin-left: auto; }
-.spread:has(.member-search) { gap: 12px; flex-wrap: wrap; margin-bottom: 16px; }
-.avatar { display: grid; place-items: center; width: 36px; height: 36px; border-radius: 50%; background: #e8eeff; color: #3455c9; font-weight: 700; }
-.self { font-size: 12px; margin-left: 8px; color: #395dda; }
-.activeMember { color: #09805e; }
-.activeMember::before { content: '● '; font-size: 10px; }
-:deep(.members) { min-width: 670px; }
-:deep(.members td) { padding: 16px 14px; }
-:deep(.members th) { padding: 10px 14px; }
-summary { cursor: pointer; color: #395dda; }
-.permission-list { max-width: 240px; overflow-wrap: anywhere; margin-top: 8px; }
-</style>

@@ -6,20 +6,14 @@ import jakarta.servlet.http.HttpServletResponse;
 import jakarta.servlet.http.HttpSession;
 import jakarta.validation.Valid;
 import org.springframework.beans.factory.ObjectProvider;
-import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.Authentication;
-import org.springframework.security.core.context.SecurityContext;
 import org.springframework.security.core.context.SecurityContextHolder;
-import org.springframework.security.web.context.HttpSessionSecurityContextRepository;
-import org.springframework.security.web.context.SecurityContextRepository;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RestController;
 
-import java.time.Instant;
-import java.util.List;
 import java.util.Objects;
 
 /**
@@ -38,6 +32,7 @@ public class AuthController {
     public static final String PATH_LOGIN = "/api/v1/auth/login";
     public static final String PATH_ME = "/api/v1/auth/me";
     public static final String PATH_PROFILE = "/api/v1/auth/profile";
+    public static final String PATH_PASSWORD = "/api/v1/auth/password";
     public static final String PATH_LOGOUT = "/api/v1/auth/logout";
 
     private final ObjectProvider<AuthService> authService;
@@ -47,15 +42,20 @@ public class AuthController {
 
     private final AuthSessionRegistry sessionRegistry;
 
-    /** 与安全链默认的 SecurityContextHolderFilter 使用同一会话属性键。 */
-    private final SecurityContextRepository securityContextRepository = new HttpSessionSecurityContextRepository();
+    private final ObjectProvider<PasswordService> passwords;
+
+    /** 会话建立（docs/25 §4.2 抽取）：登录成功轮换会话、写安全上下文、登记会话，第三方登录复用。 */
+    private final ObjectProvider<SessionService> sessions;
 
     public AuthController(ObjectProvider<AuthService> authService, ObjectProvider<BootstrapService> bootstrapService,
-            AuthSessionRegistry sessionRegistry, ObjectProvider<ProfileService> profiles) {
+            AuthSessionRegistry sessionRegistry, ObjectProvider<ProfileService> profiles,
+            ObjectProvider<PasswordService> passwords, ObjectProvider<SessionService> sessions) {
         this.authService = authService;
         this.profiles = profiles;
         this.bootstrapService = bootstrapService;
         this.sessionRegistry = Objects.requireNonNull(sessionRegistry, "sessionRegistry must not be null");
+        this.passwords = passwords;
+        this.sessions = sessions;
     }
 
     /**
@@ -107,27 +107,9 @@ public class AuthController {
         // 不信任原始转发头：容器在 forward-headers-strategy 配置后才会改写 remoteAddr
         String clientIp = httpRequest.getRemoteAddr();
         AuthService.LoginResult result = service.login(request.username(), request.password(), clientIp);
-        AuthenticatedUser user = new AuthenticatedUser(result.userId(), result.username(), result.displayName());
-        // 会话固定防护：登录成功轮换会话 ID（旧会话立即失效，旧 ID 不可继续使用）
-        HttpSession existingSession = httpRequest.getSession(false);
-        if (existingSession != null) {
-            try {
-                sessionRegistry.unregister(existingSession.getId());
-                existingSession.invalidate();
-            } catch (IllegalStateException ignored) {
-                // 已被并发请求或过滤器失效：继续创建新会话
-            }
-        }
-        HttpSession session = httpRequest.getSession(true);
-        Instant now = Instant.now();
-        session.setAttribute(SessionLifecycleFilter.ATTR_LOGIN_AT, now);
-        session.setAttribute(SessionLifecycleFilter.ATTR_LAST_ACCESS_AT, now);
-        SecurityContext context = SecurityContextHolder.createEmptyContext();
-        context.setAuthentication(new UsernamePasswordAuthenticationToken(user, null, List.of()));
-        SecurityContextHolder.setContext(context);
-        // SessionCreationPolicy.IF_REQUIRED：登录成功时创建/复用轮换后的会话并持久化上下文
-        securityContextRepository.saveContext(context, httpRequest, httpResponse);
-        sessionRegistry.register(user.userId(), session.getId());
+        // 会话建立（轮换、写安全上下文、登记）委托给 SessionService（docs/25 §4.2 抽取）
+        AuthenticatedUser user = sessions.getObject().establish(httpRequest, httpResponse,
+                result.userId(), result.username(), result.displayName(), result.mustChangePassword());
         return new MeResponse(user.userId().value(), user.displayName(), user.username());
     }
 
@@ -146,6 +128,27 @@ public class AuthController {
     public ProfileService.Profile updateProfile(Authentication authentication,
             @Valid @RequestBody ProfileService.Update input) {
         return profiles.getObject().update(principal(authentication), input);
+    }
+
+    /**
+     * 本人改密（docs/24 §4.4）。成功后清除首登标记，并撤销该用户除当前会话外的全部会话。
+     *
+     * @param request      当前密码与新密码
+     * @param authentication 已认证主体
+     * @param httpRequest  当前请求（用于定位当前会话）
+     * @return 改密后的当前用户信息
+     */
+    @PutMapping(PATH_PASSWORD)
+    public ProfileService.Profile changePassword(@Valid @RequestBody PasswordChangeRequest request,
+            Authentication authentication, HttpServletRequest httpRequest) {
+        AuthenticatedUser actor = principal(authentication);
+        passwords.getObject().change(actor, request.currentPassword(), request.newPassword());
+        HttpSession session = httpRequest.getSession(false);
+        if (session != null) {
+            session.removeAttribute(SessionLifecycleFilter.ATTR_MUST_CHANGE_PASSWORD);
+        }
+        sessionRegistry.revokeOthers(actor.userId(), session == null ? null : session.getId());
+        return profiles.getObject().current(actor);
     }
 
     private static AuthenticatedUser principal(Authentication authentication) {
@@ -183,6 +186,12 @@ public class AuthController {
      * @param username    登录名
      */
     public record MeResponse(String userId, String displayName, String username) {
+    }
+
+    /** 本人改密入参（docs/24 §4.3）。 */
+    public record PasswordChangeRequest(
+            @jakarta.validation.constraints.NotBlank String currentPassword,
+            @jakarta.validation.constraints.NotBlank @jakarta.validation.constraints.Size(max = 128) String newPassword) {
     }
 
     /**

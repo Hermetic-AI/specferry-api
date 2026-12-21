@@ -28,9 +28,10 @@ public interface UserDirectory {
     UserRecord requireByUsername(String username);
 
     /**
-     * @param userId      平台用户 ID
-     * @param displayName 展示名
+     * @param userId             平台用户 ID
+     * @param displayName        展示名
+     * @param mustChangePassword 首登强制改密标记（docs/24 §4.1，V14）
      */
-    record UserRecord(ObjectId userId, String displayName) {
+    record UserRecord(ObjectId userId, String displayName, boolean mustChangePassword) {
     }
 }

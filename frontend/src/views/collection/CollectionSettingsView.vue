@@ -10,7 +10,8 @@ import { useRoute, useRouter } from 'vue-router'
 import AppIcon from '@/components/icons/AppIcon.vue'
 import AuthConfigFields from '@/components/domain/AuthConfigFields.vue'
 import CollectionActionList from '@/components/domain/CollectionActionList.vue'
-import { useApis } from '@/stores/apis'
+import { useApis, useOnlineApis } from '@/stores/apis'
+import { usePlatform } from '@/stores/platform'
 import { useProject } from '@/stores/project'
 import { useSession } from '@/stores/session'
 import { useUi } from '@/stores/ui'
@@ -31,7 +32,8 @@ import { configIssues, normalizeVariableRows } from '@/utils/collectionConfig'
 const route = useRoute()
 const router = useRouter()
 
-const apis = useApis()
+// 在线项目编辑在线集合（配置按账号存本机，不上传；P0·08）；本地项目保持原逻辑
+const apis = usePlatform().isOnline ? useOnlineApis() : useApis()
 const project = useProject()
 const session = useSession()
 const ui = useUi()

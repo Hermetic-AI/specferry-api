@@ -46,7 +46,9 @@
 | `LAST_ADMIN_PROTECTED` | 409 | 移除或降级成员会使项目/空间失去最后一个具备管理权限的有效成员 | 先授予其他成员 `admin` 或 `member.manage` 再调整 |
 | `SNAPSHOT_TOO_LARGE` | 422 | 全量请求对象数或单页 limit 超过 `specferry.limits.max-snapshot-objects`（默认 10000） | 使用 `offset`/`limit` 分页读取或缩小协作线 |
 | `OUTBOX_CONFLICT` | 409 | 重放非 FAILED 的 outbox 事件，或重放时状态已被投递器改变 | 刷新事件列表后仅对 FAILED 事件重放 |
+| `LOGIN_PROVIDER_CONFLICT` | 409 | 登录方式管理（docs/25）：新建时标识已存在；已有账号用这种方式登录过时删除（只能停用）；由部署配置预置（`managedBy=FILE`）的登录方式被修改或删除 | 更换标识；改为停用；FILE 预置的登录方式只能在部署配置里改 |
 | `PAYLOAD_TOO_LARGE` | 413 | 带请求体的写方法（POST/PUT/PATCH）`Content-Length` 超过 `specferry.limits.max-import-bytes` 的 2 倍（默认 20 MiB），由 `RequestSizeLimitFilter` 直接拒绝 | 缩小请求体（拆分文档或提交）后重试 |
+| `PASSWORD_CHANGE_REQUIRED` | 403 | 账号处于首登强制改密状态（管理员建号或重置密码后），除 `PUT /auth/password`、`GET /auth/me`、`POST /auth/logout` 外的请求一律拒绝（docs/24） | 先调用 `PUT /auth/password` 修改密码，再继续其他操作 |
 | `INTERNAL_ERROR` | 500 | 未预期异常（服务端仅记录日志，不返回内部细节） | 稍后重试；携带 `traceId` 联系维护者排查 |
 
 ## 字段级错误码（`errors[].code`）
@@ -67,7 +69,7 @@
 | 403 | 已认证但无权限 / CSRF 失败 | `FORBIDDEN` |
 | 404 | 资源不存在或无权知道存在性 | `NOT_FOUND` |
 | 405 | 方法不支持 | `METHOD_NOT_ALLOWED` |
-| 409 | 冲突（并发、幂等、状态机、基线过期、归档、最后管理员保护） | `EXPECTED_REV_MISMATCH`、`OBJECT_DIGEST_MISMATCH`、`IDEM_KEY_CONFLICT`、`BASE_EXPIRED`、`RELEASE_NOT_READY`、`DOC_CONFLICT`、`PROJECT_CONFLICT`、`LINE_CONFLICT`、`PROJECT_ARCHIVED`、`LINE_ARCHIVED`、`LAST_ADMIN_PROTECTED`、`OUTBOX_CONFLICT`、`BOOTSTRAP_ALREADY_DONE` |
+| 409 | 冲突（并发、幂等、状态机、基线过期、归档、最后管理员保护） | `EXPECTED_REV_MISMATCH`、`OBJECT_DIGEST_MISMATCH`、`IDEM_KEY_CONFLICT`、`BASE_EXPIRED`、`RELEASE_NOT_READY`、`DOC_CONFLICT`、`PROJECT_CONFLICT`、`LINE_CONFLICT`、`PROJECT_ARCHIVED`、`LINE_ARCHIVED`、`LAST_ADMIN_PROTECTED`、`OUTBOX_CONFLICT`、`BOOTSTRAP_ALREADY_DONE`、`LOGIN_PROVIDER_CONFLICT` |
 | 413 | 请求体过大（请求体硬闸） | `PAYLOAD_TOO_LARGE` |
 | 422 | 输入无效或业务规则拒绝 | `VALIDATION_FAILED`、`MALFORMED_REQUEST`、`OBJECT_NOT_FOUND`、`SNAPSHOT_TOO_LARGE` |
 | 429 | 登录限速 | `TOO_MANY_ATTEMPTS` |

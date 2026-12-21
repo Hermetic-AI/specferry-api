@@ -22,11 +22,14 @@ info:
     - **资源限额**：`specferry.limits.*` 控制导入文档字节数、单次变更条数、单对象字节数、对象总数与页大小；
       超限由服务层返回 422 `VALIDATION_FAILED`（`errors[].field` 指明 `document` / `changes` / `changes[i].object`），
       带 `Content-Length` 且超过导入上限 2 倍的写请求由请求体硬闸直接返回 413 `PAYLOAD_TOO_LARGE`。
-    - **认证与 CSRF**：除 `/api/v1/meta`、`/api/v1/auth/login`、`/api/v1/auth/bootstrap`、`/actuator/health/**`
-      外均需登录会话 Cookie；写请求需同时携带 CSRF Cookie `XSRF-TOKEN` 与请求头 `X-XSRF-TOKEN`
-      （`/api/v1/auth/login`、`/api/v1/auth/bootstrap` 免 CSRF）。
-    - **预留能力**：信封加密（`specferry.crypto.master-key`）当前为预留能力，未对业务数据启用加密，
-      见 `docs/api/envelope-crypto.md`。
+    - **认证与 CSRF**：除 `/api/v1/meta`、`/api/v1/auth/login`、`/api/v1/auth/bootstrap`、
+      `/api/v1/auth/providers/{code}/login`、`/api/v1/auth/providers/{code}/start`、
+      `/api/v1/auth/providers/{code}/callback`、`/actuator/health/**` 外均需登录会话 Cookie；写请求需同时携带
+      CSRF Cookie `XSRF-TOKEN` 与请求头 `X-XSRF-TOKEN`（`/api/v1/auth/login`、`/api/v1/auth/bootstrap`、
+      第三方登录 POST 免 CSRF）。
+    - **预留能力**：信封加密（`specferry.crypto.master-key`）的第一个业务使用方是登录方式的客户端密钥
+      （docs/25，`login_provider.secret_enc`）：主密钥未配置时保存含密钥的 OIDC 登录方式会得到明确的
+      422，不会悄悄存成明文，见 `docs/api/envelope-crypto.md`。
     - **会话与限速**：登录成功轮换会话 ID；会话受空闲/绝对超时与撤销约束；登录限速按 IP+用户名与 IP 全局双维度生效。
   license:
     name: Proprietary
@@ -135,13 +138,58 @@ paths:
       operationId: getMe
       responses:
         '200':
-          description: 当前用户信息
+          description: 当前用户信息（含平台管理员与首登改密标记，docs/24）
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/MeResponse'
+                $ref: '#/components/schemas/Profile'
         '401':
           $ref: '#/components/responses/Unauthorized'
+  /api/v1/auth/password:
+    put:
+      tags: [auth]
+      summary: 本人改密（docs/24）。首登强制改密期间是唯一放行的写操作
+      operationId: changePassword
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PasswordChangeRequest'
+      responses:
+        '200':
+          description: 改密后的当前用户信息；撤销当前会话之外的全部会话
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Profile'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+  /api/v1/auth/register:
+    post:
+      tags: [auth]
+      summary: 开放注册（匿名、免 CSRF）。关闭开放注册后返回 403（docs/24）
+      operationId: register
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '201':
+          description: 注册成功（随后用同一账号登录）
+        '403':
+          description: 开放注册已关闭
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '422':
+          $ref: '#/components/responses/ValidationError'
   /api/v1/auth/logout:
     post:
       tags: [auth]
@@ -156,6 +204,520 @@ paths:
                 $ref: '#/components/schemas/LogoutResponse'
         '401':
           $ref: '#/components/responses/Unauthorized'
+  /api/v1/auth/providers/{code}/login:
+    post:
+      tags: [auth]
+      summary: 第三方登录（docs/25；匿名、免 CSRF）。用「自定义登录接口」类型的登录方式登录
+      description: |
+        成功时返回与 `/api/v1/auth/login` 相同形态的 `MeResponse` 并建立会话（轮换会话 ID）。
+        失败对外统一 401（账号不存在、密码错误、对方系统不可用对登录的人都一样），原因只进审计；
+        连续失败触发与本地登录同一套限速（429 TOO_MANY_ATTEMPTS）。
+        登录方式不存在或已停用同样按失败处理。
+      operationId: externalProviderLogin
+      security: []
+      parameters:
+        - { name: code, in: path, required: true, schema: { type: string }, description: 登录方式标识 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExternalLoginRequest'
+      responses:
+        '200':
+          description: 当前用户信息；同时建立会话并轮换会话 ID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MeResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          description: 登录失败次数触发限速锁定（TOO_MANY_ATTEMPTS）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+  /api/v1/auth/providers/{code}/start:
+    get:
+      tags: [auth]
+      summary: OpenID Connect 授权跳转（docs/25；匿名）。302 到对方授权页
+      description: |
+        生成一次性 state（HttpOnly、SameSite=Lax、10 分钟 Cookie），302 到对方授权页。
+        登录方式不存在、已停用或类型不是 OIDC 时 404。
+      operationId: externalProviderStart
+      security: []
+      parameters:
+        - { name: code, in: path, required: true, schema: { type: string }, description: 登录方式标识 }
+      responses:
+        '302':
+          description: 跳转对方授权页；响应带一次性 state Cookie
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/auth/providers/{code}/callback:
+    get:
+      tags: [auth]
+      summary: OpenID Connect 回调（docs/25；匿名）。换令牌、校验、建会话后 302 回工作台
+      description: |
+        校验一次性 state 与 ID Token 签名（iss/aud/exp），找到或创建账号并建立会话，
+        302 回前端工作台。任何失败（含对方拒绝、state 不匹配）302 回登录页带 error 参数。
+      operationId: externalProviderCallback
+      security: []
+      parameters:
+        - { name: code, in: path, required: true, schema: { type: string }, description: 登录方式标识 }
+        - { name: code, in: query, required: false, schema: { type: string },
+            description: 对方带回的一次性授权码 }
+        - { name: state, in: query, required: false, schema: { type: string }, description: 一次性 state }
+      responses:
+        '302':
+          description: 成功回工作台；失败回登录页带 error 参数（302，不是错误响应）
+  /api/v1/admin/login-providers/capabilities:
+    get:
+      tags: [admin]
+      summary: 登录方式能力清单（docs/25；要求平台管理员）。前端据此渲染，不写死选项
+      operationId: adminLoginProviderCapabilities
+      responses:
+        '200':
+          description: 可用类型、请求字段取值来源（密码处理方式）、令牌放置方式与内容格式
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginProviderCapabilities'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /api/v1/admin/login-providers:
+    get:
+      tags: [admin]
+      summary: 登录方式列表（docs/25；要求平台管理员）
+      description: 密钥只返回 secretSet（true/false），不返回密文或明文；users 为已绑定账号数。
+      operationId: adminListLoginProviders
+      responses:
+        '200':
+          description: 登录方式列表（按 sort_order、code 排序）
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/LoginProviderView'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    post:
+      tags: [admin]
+      summary: 新建登录方式（docs/25）。code 唯一，创建后不可改
+      description: |
+        含 secret 而 OIDC 需要且信封加密主密钥未配置（specferry.crypto.master-key）时，
+        得到 422 VALIDATION_FAILED（errors[].field=secret）的明确提示，不会悄悄存成明文。
+        客户端密钥加密保存，读取只返回「已设置」。
+      operationId: adminCreateLoginProvider
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginProviderCreateRequest'
+      responses:
+        '201':
+          description: 创建的登录方式
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginProviderView'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: 标识已存在（LOGIN_PROVIDER_CONFLICT）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+  /api/v1/admin/login-providers/{id}:
+    put:
+      tags: [admin]
+      summary: 修改登录方式（docs/25）。请求里不带 secret 表示保持不变
+      description: code/kind 不可改；由部署配置预置（managedBy=FILE）的不允许修改（409），只能停用/启用。
+      operationId: adminUpdateLoginProvider
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginProviderUpdateRequest'
+      responses:
+        '200':
+          description: 更新后的登录方式
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginProviderView'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: FILE 预置被修改（LOGIN_PROVIDER_CONFLICT）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+    delete:
+      tags: [admin]
+      summary: 删除登录方式（docs/25）。已有账号用这种方式登录过时拒绝（409），只能停用
+      description: |
+        这些账号没有本地密码，删掉配置后它们既登不了，也没法在「用户」页重置密码。
+        FILE 预置的不能删除。
+      operationId: adminDeleteLoginProvider
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: 已删除
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: 有绑定账号（LOGIN_PROVIDER_CONFLICT）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+  /api/v1/admin/login-providers/{id}/state:
+    put:
+      tags: [admin]
+      summary: 停用或启用登录方式（docs/25）。停用只影响后续登录，已登录的账号不受影响
+      operationId: adminChangeLoginProviderState
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [enabled]
+              properties:
+                enabled: { type: boolean }
+      responses:
+        '200':
+          description: 已变更
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/admin/login-providers/test:
+    post:
+      tags: [admin]
+      summary: 测试连接（docs/25）。用请求体里的配置现场测一次，不落库
+      description: |
+        返回每一步的耗时与读到的账号标识、显示名、邮箱；令牌不返回，测试账号与密码不落库、不写日志。
+        CUSTOM_HTTP 走「登录接口 → 用户信息接口」两步；OIDC 只做发现文档一步。
+      operationId: adminTestLoginProvider
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginProviderTestRequest'
+      responses:
+        '200':
+          description: 测试结论（ok=false 也是 200，msg 给出面向管理员的说明）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginProviderTestResponse'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+  /api/v1/admin/overview:
+    get:
+      tags: [admin]
+      summary: 平台概览计数（docs/24；要求平台管理员）
+      operationId: adminOverview
+      responses:
+        '200':
+          description: 账号数、启停数、平台管理员数、待改密数、空间数
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminOverview'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /api/v1/admin/users:
+    get:
+      tags: [admin]
+      summary: 平台账号分页列表（docs/24；要求平台管理员）
+      operationId: adminListUsers
+      parameters:
+        - { name: query, in: query, schema: { type: string }, description: 按登录名或显示名模糊匹配 }
+        - { name: state, in: query, schema: { type: string, enum: [ACTIVE, DISABLED] } }
+        - { name: instanceAdmin, in: query, schema: { type: boolean } }
+        - { name: page, in: query, schema: { type: integer, minimum: 0, default: 0 } }
+        - { name: size, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 20 } }
+      responses:
+        '200':
+          description: 账号分页，带空间角色、项目专属角色摘要与最近登录
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminUserPage'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    post:
+      tags: [admin]
+      summary: 新建账号（docs/24）。不传 password 时生成临时密码（响应只出现一次）
+      operationId: adminCreateUser
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AdminCreateUserRequest'
+      responses:
+        '201':
+          description: 创建的账号；generated 时带 temporaryPassword
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminCreatedUser'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+  /api/v1/admin/users/{userId}:
+    patch:
+      tags: [admin]
+      summary: 修改显示名、联系邮箱（docs/24）
+      operationId: adminUpdateUser
+      parameters:
+        - { name: userId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AdminUpdateUserRequest'
+      responses:
+        '200':
+          description: 更新后的账号
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminUser'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/admin/users/{userId}/state:
+    post:
+      tags: [admin]
+      summary: 停用或启用账号（docs/24）。停用立即下线并保留数据与授权
+      operationId: adminChangeUserState
+      parameters:
+        - { name: userId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [state]
+              properties:
+                state: { type: string, enum: [ACTIVE, DISABLED] }
+      responses:
+        '200':
+          description: 已变更
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: 对自己操作（WORKSPACE_CONFLICT）或最后一个启用的平台管理员（LAST_ADMIN_PROTECTED）
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+  /api/v1/admin/users/{userId}/password-reset:
+    post:
+      tags: [admin]
+      summary: 重置密码（docs/24）。返回只显示一次的临时密码，账号下次登录必须先改密
+      operationId: adminResetUserPassword
+      parameters:
+        - { name: userId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: 临时密码
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [temporaryPassword]
+                properties:
+                  temporaryPassword: { type: string }
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/admin/users/{userId}/sessions/revoke:
+    post:
+      tags: [admin]
+      summary: 强制下线该账号的全部会话（docs/24）
+      operationId: adminRevokeUserSessions
+      parameters:
+        - { name: userId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: 撤销数量
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [revoked]
+                properties:
+                  revoked: { type: integer }
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/admin/users/{userId}/instance-admin:
+    put:
+      tags: [admin]
+      summary: 授予平台管理员（docs/24）。不能对自己授予
+      operationId: adminGrantInstanceAdmin
+      parameters:
+        - { name: userId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: 已授予
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: 对自己授予，或账号已是平台管理员
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+    delete:
+      tags: [admin]
+      summary: 取消平台管理员（docs/24）。不能取消自己；最后一个启用的平台管理员不能被取消
+      operationId: adminRevokeInstanceAdmin
+      parameters:
+        - { name: userId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: 已取消
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: 对自己取消，或最后一个启用的平台管理员
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ApiError'
+  /api/v1/admin/settings:
+    get:
+      tags: [admin]
+      summary: 读取平台设置（docs/24）
+      operationId: adminGetSettings
+      responses:
+        '200':
+          description: 当前设置
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [allowRegister]
+                properties:
+                  allowRegister: { type: boolean }
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    put:
+      tags: [admin]
+      summary: 写入平台设置（docs/24）。写入后以数据库为准
+      operationId: adminPutSettings
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [allowRegister]
+              properties:
+                allowRegister: { type: boolean }
+      responses:
+        '200':
+          description: 已写入
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /api/v1/admin/permissions:
+    get:
+      tags: [admin]
+      summary: 三层权限清单（docs/24 §4.3 第二批）。平台、空间、项目各一份，同时带编码与中文名
+      operationId: adminPermissions
+      responses:
+        '200':
+          description: 三层权限清单
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [platform, space, project]
+                properties:
+                  platform:
+                    type: array
+                    items: { $ref: '#/components/schemas/PermissionItem' }
+                  space:
+                    type: array
+                    items: { $ref: '#/components/schemas/PermissionItem' }
+                  project:
+                    type: array
+                    items: { $ref: '#/components/schemas/PermissionItem' }
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /api/v1/admin/users/{userId}/access:
+    get:
+      tags: [admin]
+      summary: 账号的三层角色概览（docs/24）
+      operationId: adminUserAccess
+      parameters:
+        - { name: userId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: 平台角色、各空间的空间角色与继承的项目角色、各项目的专属角色
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccessView'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/admin/access/check:
+    get:
+      tags: [admin]
+      summary: 权限检查（docs/24）：某人在这一个项目里的空间权限与项目权限，含来源
+      operationId: adminAccessCheck
+      parameters:
+        - { name: userId, in: query, required: true, schema: { type: string, format: uuid } }
+        - { name: projectId, in: query, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: 平台、空间、项目三块，每项权限带是否授予与来源
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CheckView'
+        '403':
+          $ref: '#/components/responses/Forbidden'
   /api/v1/projects:
     get:
       tags: [projects]
@@ -1809,7 +2371,7 @@ components:
           type: string
     MetaResponse:
       type: object
-      required: [name, version, apiVersion]
+      required: [name, version, apiVersion, allowRegister]
       properties:
         name:
           type: string
@@ -1820,6 +2382,29 @@ components:
         apiVersion:
           type: string
           example: v1
+        allowRegister:
+          type: boolean
+          description: 开放注册是否开启（docs/24）；登录页据此显示「注册账号」入口
+        loginProviders:
+          type: array
+          description: 已启用的第三方登录入口（docs/25 §4.3）；登录页据此渲染入口，为空表示没有配置
+          items:
+            $ref: '#/components/schemas/LoginProviderEntry'
+    LoginProviderEntry:
+      type: object
+      required: [code, kind, displayName]
+      properties:
+        code:
+          type: string
+          description: 登录方式标识（登录入口跳转用）
+        kind:
+          type: string
+          enum: [CUSTOM_HTTP, OIDC]
+          description: CUSTOM_HTTP 自定义登录接口（页内账号密码表单）；OIDC 跳到 /start
+        displayName:
+          type: string
+          description: 登录页按钮上的文字
+      description: docs/25 §4.3。只列已启用的登录方式
     BootstrapRequest:
       type: object
       required: [code, username, password, displayName]
@@ -1855,6 +2440,433 @@ components:
           type: string
         username:
           type: string
+    ExternalLoginRequest:
+      type: object
+      required: [username, password]
+      description: 第三方登录入参（docs/25 §4.4），形态与 /auth/login 一致；用户在对方系统输入的账号与密码
+      properties:
+        username:
+          type: string
+        password:
+          type: string
+          description: 明文经 HTTPS 到 SpecFerry；按登录方式配置做摘要（或不做）后发给对方，不落日志
+    LoginProviderProvision:
+      type: object
+      description: 新用户的默认设置（docs/25 §3.4），每种登录方式各一份
+      required: [autoCreate, syncProfile]
+      properties:
+        autoCreate:
+          type: boolean
+          description: 第一次登录时没有账号是否自动创建（默认开）
+        syncProfile:
+          type: boolean
+          description: 每次登录同步显示名和邮箱（默认开）
+        joinSpace:
+          type: string
+          nullable: true
+          description: 默认加入的空间 slug；空为不加入
+        spaceRole:
+          type: string
+          nullable: true
+          description: 空间角色 code（SPACE 层）；空为不授予
+        projectRole:
+          type: string
+          nullable: true
+          description: 空间内项目角色 code（PROJECT 层）；空为不授予
+    LoginProviderView:
+      type: object
+      description: 登录方式列表项（docs/25 §4.3）。不回客户端密钥，只回 secretSet
+      required: [id, code, kind, displayName, enabled, managedBy, provision, users, secretSet]
+      properties:
+        id:
+          type: string
+          format: uuid
+        code:
+          type: string
+          description: 路径标识，创建后不可改
+        kind:
+          type: string
+          enum: [CUSTOM_HTTP, OIDC]
+        displayName:
+          type: string
+        enabled:
+          type: boolean
+        managedBy:
+          type: string
+          enum: [PAGE, FILE]
+          description: PAGE 页面维护；FILE 由部署配置预置（只能停用/启用）
+        provision:
+          $ref: '#/components/schemas/LoginProviderProvision'
+        users:
+          type: integer
+          description: 已绑定账号数（identity WHERE issuer='provider:'+code）
+        lastLoginAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: 最近一次用这种方式登录的时间；暂不返回（null）
+        secretSet:
+          type: boolean
+          description: 客户端密钥是否已设置；不返回密文或明文
+        config:
+          type: object
+          description: 接口配置（docs/25 §3.2 / §3.3），结构随 kind 变化；OIDC 的 clientSecret 不在其中
+          additionalProperties: true
+    LoginProviderCreateRequest:
+      type: object
+      required: [code, kind, displayName, config]
+      properties:
+        code:
+          type: string
+          pattern: '^[a-zA-Z0-9][a-zA-Z0-9_-]{1,31}$'
+          description: 2–32 位字母、数字、下划线或短横线，字母开头
+        kind:
+          type: string
+          enum: [CUSTOM_HTTP, OIDC]
+        displayName:
+          type: string
+          maxLength: 64
+        enabled:
+          type: boolean
+          default: false
+        config:
+          type: object
+          description: 接口配置（docs/25 §3.2 / §3.3）
+          additionalProperties: true
+        secret:
+          type: string
+          description: 客户端密钥（仅 OIDC 需要）；信封加密保存
+        provision:
+          $ref: '#/components/schemas/LoginProviderProvision'
+    LoginProviderUpdateRequest:
+      type: object
+      description: 修改入参。不带 secret 表示保持不变；code 不可改
+      properties:
+        kind:
+          type: string
+          enum: [CUSTOM_HTTP, OIDC]
+        displayName:
+          type: string
+          maxLength: 64
+        enabled:
+          type: boolean
+        config:
+          type: object
+          additionalProperties: true
+        secret:
+          type: string
+          description: 不带（或空）表示保持不变
+        provision:
+          $ref: '#/components/schemas/LoginProviderProvision'
+    LoginProviderCapabilities:
+      type: object
+      description: 能力清单（docs/25 §4.3）：前端渲染选项不写死
+      required: [kinds, fieldSources, tokenPlacements, contentTypes]
+      properties:
+        kinds:
+          type: array
+          items: { type: string, enum: [CUSTOM_HTTP, OIDC] }
+        fieldSources:
+          type: array
+          description: 请求字段取值来源（含密码处理方式；摘要由服务端计算）
+          items:
+            type: string
+            enum: [USERNAME, PASSWORD, PASSWORD_SHA256_HEX_UPPER, PASSWORD_SHA256_HEX_LOWER, PASSWORD_MD5, FIXED]
+        tokenPlacements:
+          type: array
+          description: 令牌放置方式
+          items: { type: string, enum: [HEADER, QUERY] }
+        contentTypes:
+          type: array
+          description: 登录请求内容格式
+          items: { type: string, enum: [JSON, FORM] }
+    LoginProviderTestRequest:
+      type: object
+      required: [kind, config]
+      description: 测试连接入参（docs/25 §4.4）：用请求体里的配置现场测，测试账号与密码只用于这一次请求
+      properties:
+        kind:
+          type: string
+          enum: [CUSTOM_HTTP, OIDC]
+        config:
+          type: object
+          additionalProperties: true
+        secret:
+          type: string
+          description: OIDC 客户端密钥（可选）
+        username:
+          type: string
+        password:
+          type: string
+    LoginProviderTestStep:
+      type: object
+      required: [label, ms]
+      properties:
+        label:
+          type: string
+          example: 登录接口
+        ms:
+          type: integer
+          description: 该步耗时（毫秒）
+        status:
+          type: integer
+          nullable: true
+          description: HTTP 状态码；失败且无响应时为 null
+    LoginProviderTestResponse:
+      type: object
+      description: 测试结论（docs/25 §4.4）：不返回令牌，不落库
+      required: [ok, steps]
+      properties:
+        ok:
+          type: boolean
+        steps:
+          type: array
+          items:
+            $ref: '#/components/schemas/LoginProviderTestStep'
+        subject:
+          type: string
+          nullable: true
+          description: 读到的账号标识
+        displayName:
+          type: string
+          nullable: true
+        email:
+          type: string
+          nullable: true
+        msg:
+          type: string
+          nullable: true
+          description: 失败说明（面向管理员）；不回显对方原始错误细节
+    Profile:
+      type: object
+      required: [userId, username, displayName, email, avatar, instanceAdmin, mustChangePassword]
+      properties:
+        userId:
+          type: string
+          format: uuid
+        username:
+          type: string
+        displayName:
+          type: string
+        email:
+          type: string
+          nullable: true
+        avatar:
+          type: string
+        instanceAdmin:
+          type: boolean
+          description: 是否平台管理员（docs/24）；前端仅用于入口显隐，服务端仍逐接口校验
+        mustChangePassword:
+          type: boolean
+          description: 首登强制改密标记（docs/24）；为 true 时除改密外的请求返回 403
+    PasswordChangeRequest:
+      type: object
+      required: [currentPassword, newPassword]
+      properties:
+        currentPassword:
+          type: string
+        newPassword:
+          type: string
+    AdminOverview:
+      type: object
+      required: [users, active, disabled, instanceAdmins, mustChangePassword, spaces]
+      properties:
+        users: { type: integer }
+        active: { type: integer }
+        disabled: { type: integer }
+        instanceAdmins: { type: integer }
+        mustChangePassword: { type: integer }
+        spaces: { type: integer }
+    AdminUserPage:
+      type: object
+      required: [users, total, page, size]
+      properties:
+        total: { type: integer }
+        page: { type: integer }
+        size: { type: integer }
+        users:
+          type: array
+          items:
+            $ref: '#/components/schemas/AdminUser'
+    AdminUser:
+      type: object
+      required: [userId, username, displayName, state, instanceAdmin, mustChangePassword, spaces, projectRoles]
+      properties:
+        userId:
+          type: string
+          format: uuid
+        username:
+          type: string
+          nullable: true
+          description: 登录名；纯第三方账号可能没有本地登录名
+        displayName:
+          type: string
+        state:
+          type: string
+          enum: [ACTIVE, DISABLED]
+        contactEmail:
+          type: string
+          nullable: true
+        instanceAdmin:
+          type: boolean
+        mustChangePassword:
+          type: boolean
+        lastLoginAt:
+          type: string
+          nullable: true
+        spaces:
+          type: array
+          items:
+            type: object
+            required: [workspaceId, name, slug, personal, spaceRoles]
+            properties:
+              workspaceId: { type: string, format: uuid }
+              name: { type: string }
+              slug: { type: string }
+              personal: { type: boolean, description: 个人空间（前端折叠为计数） }
+              spaceRoles:
+                type: array
+                items: { type: string }
+        projectRoles:
+          type: array
+          items:
+            type: object
+            required: [projectId, name, workspaceId, role]
+            properties:
+              projectId: { type: string, format: uuid }
+              name: { type: string }
+              workspaceId: { type: string, format: uuid }
+              role: { type: string }
+    AdminCreateUserRequest:
+      type: object
+      required: [username]
+      properties:
+        username:
+          type: string
+          description: 1–48 位字母、数字、点、下划线或短横线
+        displayName:
+          type: string
+        contactEmail:
+          type: string
+        password:
+          type: string
+          description: 缺省时生成临时密码
+        instanceAdmin:
+          type: boolean
+        workspaceId:
+          type: string
+          format: uuid
+          description: 可选，创建后加入该空间
+        role:
+          type: string
+          description: 加入空间时的空间角色编码（admin / developer）
+    AdminCreatedUser:
+      type: object
+      required: [user]
+      properties:
+        user:
+          $ref: '#/components/schemas/AdminUser'
+        temporaryPassword:
+          type: string
+          nullable: true
+          description: 只在本次响应出现一次；账号下次登录必须先改密
+    AdminUpdateUserRequest:
+      type: object
+      properties:
+        displayName:
+          type: string
+        contactEmail:
+          type: string
+    PermissionItem:
+      type: object
+      required: [code, label, group, tier]
+      properties:
+        code:
+          type: string
+          description: 权限码，只给后端与开发者对照用，界面显示 label
+        label:
+          type: string
+        group:
+          type: string
+        description:
+          type: string
+          nullable: true
+        tier:
+          type: string
+          enum: [platform, space, project]
+    AccessView:
+      type: object
+      required: [instanceAdmin, spaces, projectRoles]
+      properties:
+        instanceAdmin:
+          type: boolean
+        spaces:
+          type: array
+          items:
+            type: object
+            required: [workspaceId, name, slug]
+            properties:
+              workspaceId: { type: string, format: uuid }
+              name: { type: string }
+              slug: { type: string }
+              spaceRole: { type: string, nullable: true }
+              spaceRoleLabel: { type: string, nullable: true }
+              inheritProjectRole: { type: string, nullable: true }
+              inheritProjectRoleLabel: { type: string, nullable: true }
+        projectRoles:
+          type: array
+          items:
+            type: object
+            required: [projectId, name, workspaceId, role]
+            properties:
+              projectId: { type: string, format: uuid }
+              name: { type: string }
+              workspaceId: { type: string, format: uuid }
+              role: { type: string }
+              roleLabel: { type: string }
+              expiresAt: { type: string, nullable: true }
+    CheckView:
+      type: object
+      required: [userId, projectId, instanceAdmin, space, project]
+      properties:
+        userId: { type: string, format: uuid }
+        projectId: { type: string, format: uuid }
+        instanceAdmin: { type: boolean }
+        space:
+          type: object
+          required: [note, items]
+          properties:
+            note: { type: string }
+            items:
+              type: array
+              items: { $ref: '#/components/schemas/AccessItem' }
+        project:
+          type: object
+          required: [note, items]
+          properties:
+            note: { type: string }
+            items:
+              type: array
+              items: { $ref: '#/components/schemas/AccessItem' }
+    AccessItem:
+      type: object
+      required: [code, label, group, allow, sources]
+      properties:
+        code: { type: string }
+        label: { type: string }
+        group: { type: string }
+        allow: { type: boolean }
+        sources:
+          type: array
+          items:
+            type: object
+            required: [role, roleLabel, scope]
+            properties:
+              role: { type: string }
+              roleLabel: { type: string }
+              scope:
+                type: string
+                enum: [inherit, project, space]
     LogoutResponse:
       type: object
       required: [ok]

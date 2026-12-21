@@ -185,18 +185,23 @@ public class MemberManagementServiceImpl implements MemberManagementService {
     private final ObjectProvider<PlatformTransactionManager> transactionManagerProvider;
     private final ObjectProvider<AuthSessionRegistry> sessionRegistryProvider;
 
+    // docs/24 §4.2：平台管理员可以管理任何项目的成员授权（管理面放行，数据面不经过这里）。
+    private final ObjectProvider<io.specferry.apps.server.auth.InstanceAdminGuard> instanceAdminGuardProvider;
+
     public MemberManagementServiceImpl(ObjectProvider<JdbcTemplate> jdbcTemplateProvider,
             ObjectProvider<UserDirectory> userDirectoryProvider,
             ObjectProvider<ProjectAccessGuard> accessGuardProvider,
             ObjectProvider<AuditSink> auditSinkProvider,
             ObjectProvider<PlatformTransactionManager> transactionManagerProvider,
-            ObjectProvider<AuthSessionRegistry> sessionRegistryProvider) {
+            ObjectProvider<AuthSessionRegistry> sessionRegistryProvider,
+            ObjectProvider<io.specferry.apps.server.auth.InstanceAdminGuard> instanceAdminGuardProvider) {
         this.jdbcTemplateProvider = jdbcTemplateProvider;
         this.userDirectoryProvider = userDirectoryProvider;
         this.accessGuardProvider = accessGuardProvider;
         this.auditSinkProvider = auditSinkProvider;
         this.transactionManagerProvider = transactionManagerProvider;
         this.sessionRegistryProvider = sessionRegistryProvider;
+        this.instanceAdminGuardProvider = instanceAdminGuardProvider;
     }
 
     @Override
@@ -489,6 +494,10 @@ public class MemberManagementServiceImpl implements MemberManagementService {
     }
 
     private void authorizeMemberManage(ObjectId project, ObjectId actorId) {
+        io.specferry.apps.server.auth.InstanceAdminGuard instanceAdmin = instanceAdminGuardProvider.getIfAvailable();
+        if (instanceAdmin != null && instanceAdmin.isAdmin(actorId)) {
+            return;
+        }
         ProjectAccessGuard guard = accessGuardProvider.getIfAvailable();
         if (guard != null) {
             guard.authorize(project, actorId, Action.MEMBER_MANAGE);

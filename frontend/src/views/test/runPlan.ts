@@ -19,6 +19,8 @@ export interface PlanStep {
   method: string
   label: string
   wireMethod: string
+  /** 套件成员名（P1·19；仅套件计划的步骤携带，用于结果分组展示） */
+  groupLabel?: string
 }
 
 export interface RunUnit {

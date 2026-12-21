@@ -14,6 +14,7 @@ import { isApiError } from '@/api/http'
 import {
   BUILTIN_ROLE_CODES,
   isEndpointUnavailable,
+  roleLabel,
   teamApi,
   type AuditEventView,
   type AuditQuery,
@@ -288,7 +289,7 @@ export const useTeam = defineStore('team', () => {
         roleCode,
         expiresAt: request.expiresAt ?? null,
       })
-      actionNotice.value = `已授予 ${member.username || username} 角色 ${roleCode}`
+      actionNotice.value = `已授予 ${member.username || username} 角色 ${roleLabel(roleCode)}`
       await refreshPlatformAfterMutation()
       await loadMembers(true)
       await loadOwnPermissions()
@@ -340,7 +341,7 @@ export const useTeam = defineStore('team', () => {
         next[idx] = member
         members.value = next
       }
-      actionNotice.value = `已将 ${member.username || userId} 的角色调整为 ${roleCode}`
+      actionNotice.value = `已将 ${member.username || userId} 的角色调整为 ${roleLabel(roleCode)}`
       await refreshPlatformAfterMutation()
       await loadMembers(true)
       await loadOwnPermissions()

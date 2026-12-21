@@ -68,6 +68,7 @@ class OpenApiContractTest {
             "LAST_ADMIN_PROTECTED",
             "SNAPSHOT_TOO_LARGE",
             "OUTBOX_CONFLICT",
+            "LOGIN_PROVIDER_CONFLICT",
             "PAYLOAD_TOO_LARGE");
 
     private static final Set<String> HTTP_METHODS = Set.of("get", "post", "put", "patch", "delete");

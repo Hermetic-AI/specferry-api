@@ -21,10 +21,17 @@ public final class AuthSchema {
     public static final String TABLE_ROLE_BINDING = "role_binding";
     public static final String TABLE_AUDIT_EVENT = "audit_event";
     public static final String TABLE_INSTANCE_BOOTSTRAP = "instance_bootstrap";
+    /** 平台管理员（docs/24 §4.1 第一批，V14）。 */
+    public static final String TABLE_INSTANCE_ADMIN = "instance_admin";
+    /** 平台级设置（docs/24 §4.1 第一批，V14），键值各一行。 */
+    public static final String TABLE_INSTANCE_SETTING = "instance_setting";
+    /** 登录方式（docs/25 §4.1，V16）：内置两种类型的第三方登录入口，全部用配置描述。 */
+    public static final String TABLE_LOGIN_PROVIDER = "login_provider";
 
-    /** 内置角色码（docs/04 §2.1 默认角色模板的 P0 两档）。 */
+    /** 内置角色码（docs/04 §2.1 默认角色模板的 P0 两档 + docs/24 §2 的空间管理员）。 */
     public static final String ROLE_ADMIN = "admin";
     public static final String ROLE_DEVELOPER = "developer";
+    public static final String ROLE_SPACE_ADMIN = "space_admin";
 
     /** 实体状态取值。 */
     public static final String STATE_ACTIVE = "ACTIVE";
@@ -49,11 +56,9 @@ public final class AuthSchema {
     public static final String SQL_SELECT_DEFAULT_WORKSPACE =
             "SELECT id FROM " + TABLE_WORKSPACE + " WHERE slug = ? AND state = ?";
 
-    /** 实例管理员判定：存在绑定内置 admin 角色的主体（docs/04 §1：仅在尚无实例管理员时生成引导码）。 */
+    /** 平台管理员判定：instance_admin 表里存在记录（docs/24 §4.1：改读新表，空间角色不再参与）。 */
     public static final String SQL_HAS_INSTANCE_ADMIN =
-            "SELECT COUNT(*) FROM " + TABLE_ROLE_BINDING + " rb"
-                    + " JOIN " + TABLE_ROLE + " r ON r.id = rb.role_id AND r.workspace_id = rb.workspace_id"
-                    + " WHERE r.builtin = TRUE AND r.code = '" + ROLE_ADMIN + "'";
+            "SELECT COUNT(*) FROM " + TABLE_INSTANCE_ADMIN;
 
     /** 引导码单行表的全部列（docs/04 §2 P0 子集，单行语义由写入方保证）。 */
     public static final String SQL_INSERT_BOOTSTRAP_CODE =

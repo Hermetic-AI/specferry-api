@@ -3,6 +3,7 @@ import { brand } from '@/brand'
 import { computed, onMounted, ref, watch } from 'vue'
 import { isApiError } from '@/api/http'
 import { platformApi } from '@/api/platform'
+import type { LoginProviderSummary } from '@/api/types'
 import { useRouter } from 'vue-router'
 import { isDesktopRuntime } from '@/desktop'
 import { desktopPlatformBridge, type DesktopPlatformTestResult } from '@/api/http'
@@ -16,6 +17,9 @@ import AppLogo from '@/components/base/AppLogo.vue'
  * - 网页端登录后才能进入工作台，桌面端未登录时可使用本地集合。
  * - 桌面端（D06）：未连接团队服务时隐藏不可用登录入口，说明需先配置团队服务；
  *   也支持在登录页直接配置服务地址并检测连接；服务不可达时仍可返回本地工作台。
+ * - 第三方登录（25 号方案）：按 /meta 的 loginProviders 渲染「使用 ×× 登录」；
+ *   自定义登录接口在卡片内切换成账号密码表单，OpenID Connect 整页跳转 /start。
+ * - allowRegister=false 时隐藏「注册账号」入口。
  */
 const router = useRouter()
 const platform = usePlatform()
@@ -32,6 +36,71 @@ const passwordFields = computed(() =>
 )
 const loggingIn = ref(false)
 const error = ref<PlatformErrorInfo | null>(null)
+
+/* ---------------- 第三方登录 ---------------- */
+
+const providers = computed<LoginProviderSummary[]>(() => platform.meta?.loginProviders ?? [])
+const canRegister = computed(() => platform.meta?.allowRegister !== false)
+
+/** 正在用第三方账号密码登录的方式（卡片内切换成表单） */
+const activeProvider = ref<LoginProviderSummary | null>(null)
+const providerUsername = ref('')
+const providerPassword = ref('')
+const providerBusy = ref(false)
+const providerError = ref('')
+
+function openProviderForm(p: LoginProviderSummary): void {
+  activeProvider.value = p
+  providerUsername.value = ''
+  providerPassword.value = ''
+  providerError.value = ''
+}
+
+function cancelProviderForm(): void {
+  activeProvider.value = null
+  providerError.value = ''
+}
+
+async function enterAfterLogin(account: { displayName?: string; username?: string }): Promise<void> {
+  const redirect = typeof router.currentRoute.value.query.redirect === 'string'
+    ? router.currentRoute.value.query.redirect
+    : ''
+  const back = /^\/(?![\\/])/.test(redirect) && router.resolve(redirect).name !== 'login'
+  await router.replace(back ? redirect : platform.projects.length ? '/api' : '/projects')
+  ui.toast(`已登录：${account.displayName ?? ''}（${account.username ?? ''}）`)
+}
+
+async function onProviderLogin(): Promise<void> {
+  const provider = activeProvider.value
+  if (!provider || providerBusy.value) return
+  if (!providerUsername.value.trim() || !providerPassword.value) {
+    providerError.value = '请填写第三方账号与密码'
+    return
+  }
+  providerBusy.value = true
+  providerError.value = ''
+  try {
+    const account = await platformApi.externalLogin(provider.code, {
+      username: providerUsername.value.trim(),
+      password: providerPassword.value,
+    })
+    await platform.completeExternalLogin(account)
+    await enterAfterLogin(account)
+  } catch (err) {
+    const info = platformErrorInfo(err)
+    // 失败对外统一 401：不区分「账号不存在 / 已停用 / 密码错 / 对方系统故障」
+    providerError.value =
+      info.status === 401 || info.status === 0
+        ? '登录失败，请稍后重试或联系管理员'
+        : info.message
+  } finally {
+    providerBusy.value = false
+  }
+}
+
+function startOidc(p: LoginProviderSummary): void {
+  window.location.href = platformApi.providerStartUrl(p.code)
+}
 
 const desktopBase = ref(platform.desktopPlatform.baseUrl || '')
 const configuringDesktop = ref(false)
@@ -244,6 +313,61 @@ async function onLogout(): Promise<void> {
         </div>
 
         <template v-else>
+          <!-- 第三方登录（自定义登录接口）：卡片内切换成对方的账号密码表单 -->
+          <template v-if="activeProvider">
+            <h1>使用{{ activeProvider.displayName }}登录</h1>
+            <p class="description">输入 {{ activeProvider.displayName }} 的账号密码，登录后进入工作台。</p>
+            <form method="post" @submit.prevent="onProviderLogin">
+              <div>
+                <label for="provider-username">账号</label>
+                <div class="inputBox">
+                  <AppIcon name="user" :size="18" />
+                  <input
+                    id="provider-username"
+                    v-model="providerUsername"
+                    name="username"
+                    required
+                    class="field"
+                    autocomplete="username"
+                    autocapitalize="none"
+                    spellcheck="false"
+                    placeholder="第三方账号"
+                  />
+                </div>
+              </div>
+              <div>
+                <label for="provider-password">密码</label>
+                <div class="inputBox">
+                  <AppIcon name="lock-keyhole" :size="18" />
+                  <input
+                    id="provider-password"
+                    v-model="providerPassword"
+                    name="password"
+                    required
+                    class="field secret"
+                    type="password"
+                    autocomplete="current-password"
+                    maxlength="128"
+                    placeholder="第三方密码"
+                  />
+                </div>
+              </div>
+              <p v-if="providerError" class="notice" role="alert">
+                <strong>登录失败</strong> · {{ providerError }}
+              </p>
+              <button type="submit" class="btn primary" :disabled="providerBusy">
+                {{ providerBusy ? '登录中…' : '登录' }}
+                <AppIcon v-if="!providerBusy" name="arrow-right" :size="18" />
+              </button>
+            </form>
+            <p class="switchMode">
+              <button type="button" class="link" :disabled="providerBusy" @click="cancelProviderForm">
+                返回账号密码登录
+              </button>
+            </p>
+          </template>
+
+          <template v-else>
           <h1>{{ registering ? '注册账号' : '平台登录' }}</h1>
           <p v-if="registering" class="description">首次登录后将自动创建个人空间。</p>
           <p v-else class="description">
@@ -315,15 +439,28 @@ async function onLogout(): Promise<void> {
             </button>
           </form>
           <p class="switchMode">
-            {{ registering ? '已有账号？' : '还没有账号？' }}
-            <button type="button" class="link" :disabled="loggingIn" @click="switchMode">
-              {{ registering ? '返回登录' : '注册账号' }}
-            </button>
+            <template v-if="registering">已有账号？<button type="button" class="link" :disabled="loggingIn" @click="switchMode">返回登录</button></template>
+            <template v-else-if="canRegister">还没有账号？<button type="button" class="link" :disabled="loggingIn" @click="switchMode">注册账号</button></template>
+            <template v-else>还没有账号？请联系平台管理员开通。</template>
           </p>
+          <!-- 第三方登录入口：按 /meta 的 loginProviders 渲染 -->
+          <template v-if="providers.length && !registering">
+            <div class="divider" role="separator">或使用以下方式登录</div>
+            <button
+              v-for="p in providers"
+              :key="p.code"
+              type="button"
+              class="btn providerBtn"
+              @click="p.kind === 'OIDC' ? startOidc(p) : openProviderForm(p)"
+            >
+              <AppIcon :name="p.kind === 'OIDC' ? 'globe' : 'link'" :size="16" />
+              使用{{ p.displayName }}登录
+            </button>
+          </template>
+          </template>
         </template>
       </template>
-    </section>
-    <footer v-if="brand.custom && brand.copyright" class="copyright">{{ brand.copyright }}</footer>
+    </section>    <footer v-if="brand.custom && brand.copyright" class="copyright">{{ brand.copyright }}</footer>
   </article>
 </template>
 
@@ -560,6 +697,29 @@ button {
   font-size: inherit;
   font-weight: 600;
   padding-block: 4px;
+}
+.divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--muted);
+  font-size: 12.5px;
+  margin-top: 18px;
+}
+.divider::before,
+.divider::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: var(--line);
+}
+.providerBtn {
+  width: 100%;
+  height: 42px;
+  gap: 8px;
+  margin-top: 12px;
+  font-size: 14px;
+  border-radius: 10px;
 }
 .link:hover {
   text-decoration: underline;

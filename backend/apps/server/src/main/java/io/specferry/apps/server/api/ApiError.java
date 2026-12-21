@@ -58,6 +58,12 @@ public record ApiError(String code, String message, String traceId, Instant time
 
     public static final String OUTBOX_CONFLICT = "OUTBOX_CONFLICT";
 
+    /** docs/24 §4.4：账号处于首登强制改密状态，除改密外的请求一律拒绝（403）。 */
+    public static final String PASSWORD_CHANGE_REQUIRED = "PASSWORD_CHANGE_REQUIRED";
+
+    /** docs/25 §4.3：登录方式标识重复、已有绑定账号时删除、FILE 预置被改删（409）。 */
+    public static final String LOGIN_PROVIDER_CONFLICT = "LOGIN_PROVIDER_CONFLICT";
+
     public ApiError {
         errors = errors == null ? List.of() : List.copyOf(errors);
     }

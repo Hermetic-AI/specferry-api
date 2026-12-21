@@ -3,6 +3,7 @@ import { createRouter, createWebHashHistory, createWebHistory } from 'vue-router
 import { shareSelection } from '@/stores/shareSelection'
 import { useSession } from '@/stores/session'
 import { usePlatform } from '@/stores/platform'
+import { useDataSource } from '@/stores/dataSource'
 import { isDesktopRuntime } from '@/desktop'
 
 /**
@@ -35,7 +36,7 @@ const router = createRouter({
     },
     { path: '/catalog', name: 'catalog', component: () => import('@/views/apis/CatalogView.vue') },
     { path: '/models', name: 'models', component: () => import('@/views/models/ModelsView.vue') },
-    { path: '/canvas', name: 'canvas', component: () => import('@/views/test/TestView.vue') },
+    { path: '/canvas', name: 'canvas', redirect: (to) => ({ path: '/test', query: { ...to.query, edit: 'canvas' }, hash: to.hash, replace: true }) },
     { path: '/test', name: 'test', component: () => import('@/views/test/TestView.vue') },
     { path: '/docs', name: 'docs', component: () => import('@/views/docs/DocumentManager.vue') },
     { path: '/sync', name: 'sync', component: () => import('@/views/sync/SyncView.vue') },
@@ -55,6 +56,12 @@ const router = createRouter({
     { path: '/envs', name: 'envs', component: () => import('@/views/envs/EnvsView.vue') },
     { path: '/team', name: 'team', component: () => import('@/views/team/TeamView.vue') },
     {
+      // 用户与权限（独立页，仅平台管理员）：非平台管理员直达时由页面渲染「无权限」视角
+      path: '/admin',
+      name: 'admin',
+      component: () => import('@/views/admin/AdminView.vue'),
+    },
+    {
       path: '/settings',
       name: 'settings',
       component: () => import('@/views/settings/SettingsView.vue'),
@@ -68,10 +75,12 @@ const router = createRouter({
 // F-02：会话恢复（/auth/me）完成前挂起判定（ready 门），直达 URL 与 SPA 导航行为一致；
 // init 为幂等共享 Promise，与 App.vue 启动调用共用同一次恢复，不重复请求。
 router.beforeEach(async (to) => {
+  // 旧 /test?canvas=1 链接直接落到画布模式的查询参数（P1·13：画布并入测试页）
   if (to.name === 'test' && to.query.canvas === '1') {
     const query = { ...to.query }
     delete query.canvas
-    return { path: '/canvas', query, hash: to.hash, replace: true }
+    query.edit = 'canvas'
+    return { path: '/test', query, hash: to.hash, replace: true }
   }
   const session = useSession()
   const platform = usePlatform()
@@ -81,16 +90,23 @@ router.beforeEach(async (to) => {
   if (!isDesktopRuntime() && !platform.isOnline && key !== 'login') {
     return { path: '/login', query: { redirect: to.fullPath }, replace: true }
   }
-  session.setPage(key)
+  // 画布模式下导航页键记为 canvas（导航高亮 / 权限口径与旧 /canvas 一致，P1·13）
+  session.setPage(to.name === 'test' && to.query.edit === 'canvas' ? 'canvas' : key)
   if (key === 'login') return true
+  // 用户与权限页自带「无权限」视角：在线时放行导航，由 AdminView 按 instanceAdmin / 403 自己处理
+  if (key === 'admin') return platform.isOnline
   // 本机文档分享不要求账号已有团队项目，且只能继续登录前明确勾选的清单。
   if (key === 'docs' && to.query.share === 'selected' && isDesktopRuntime() &&
       platform.isOnline && shareSelection.pending?.ids.length) return true
   shareSelection.pending = undefined
   if (platform.isOnline) {
-    if (key === 'collection') return { path: '/settings', replace: true }
+    // 在线项目开放集合设置（认证 / 公共请求配置存本机，不上传；P0·08）
     if (key === 'api' && !platform.projects.length && !platform.contextStale)
       return { path: '/projects', replace: true }
+  }
+  // 网页端 + 本地集合仍把集合设置重定向到设置页（网页端不写本地集合）；桌面端与在线项目开放
+  if (key === 'collection' && !isDesktopRuntime() && useDataSource().mode.value === 'local') {
+    return { path: '/settings', replace: true }
   }
   if (!session.canOpen(key)) {
     session.denied()

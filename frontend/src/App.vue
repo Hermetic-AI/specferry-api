@@ -9,6 +9,7 @@ import AppModal from '@/components/feedback/AppModal.vue'
 import AppPop from '@/components/feedback/AppPop.vue'
 import AppToast from '@/components/feedback/AppToast.vue'
 import DemoModal from '@/components/feedback/DemoModal.vue'
+import PasswordChangeModal from '@/components/feedback/PasswordChangeModal.vue'
 import ConfirmDialog from '@/components/domain/ConfirmDialog.vue'
 import { useDefinitionDrafts } from '@/stores/definitionDrafts'
 import { useUi } from '@/stores/ui'
@@ -167,6 +168,8 @@ onBeforeUnmount(() => {
 <template>
   <IconSprite />
   <AppShell />
+  <!-- 首登强制改密：mustChangePassword=true 时不可关闭，压在其他层之上 -->
+  <PasswordChangeModal />
   <!-- 全局反馈层（#overlay / #pop / #toast 语义） -->
   <AppModal />
   <AppPop />

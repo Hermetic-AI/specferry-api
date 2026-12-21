@@ -7,7 +7,7 @@ import { useTeam } from '@/stores/team'
 import { useUi } from '@/stores/ui'
 import { makeLocalError, type PlatformErrorInfo } from '@/stores/platform'
 import PlatformErrorBox from '@/components/feedback/PlatformErrorBox.vue'
-import { teamApi, type GrantableRole, type ProjectMemberView } from '@/api/team'
+import { teamApi, permissionListText, roleLabel, type GrantableRole, type ProjectMemberView } from '@/api/team'
 
 /**
  * 邀请成员 / 调整角色弹窗。
@@ -168,33 +168,32 @@ async function onConfirm(): Promise<void> {
       </label>
       <p v-else-if="member" class="sub">
         正在调整：<strong>{{ member.displayName || member.username }}</strong>
-        <span class="mono">（{{ member.userId }}）</span>
         <template v-if="member.roles.length">
-          · 当前角色：{{ member.roles.map((r) => r.roleCode).join('、') }}
+          · 当前角色：{{ member.roles.map((r) => roleLabel(r.roleCode)).join('、') }}
         </template>
       </p>
       <label>
         项目角色
         <select v-if="roles" v-model="roleCode" class="field">
           <option value="" disabled>请选择角色</option>
-          <option v-for="r in roles" :key="r.code" :value="r.code">{{ r.code }} · {{ r.actions.length }} 项权限</option>
+          <option v-for="r in roles" :key="r.code" :value="r.code">{{ roleLabel(r.code) }}（{{ r.actions.length }} 项权限）</option>
         </select>
         <input v-else :disabled="loadingRoles"
           v-model="roleCode"
           class="field"
           list="team-role-codes"
-          placeholder="填写空间内已定义的角色编码"
+          placeholder="填写空间内已定义的角色"
           autocomplete="off"
         />
         <datalist id="team-role-codes">
-          <option v-for="r in team.roleCodes" :key="r" :value="r">{{ r }}</option>
+          <option v-for="r in team.roleCodes" :key="r" :value="r">{{ roleLabel(r) }}</option>
         </datalist>
       </label>
       <p v-if="loadingRoles" class="sub">读取空间角色…</p>
       <p v-else-if="!roles" class="notice">角色目录暂不可用，候选仅为建议，请向管理员确认后填写。</p>
       <p v-else-if="!roles.length" class="notice">当前空间没有可授予角色，请联系空间管理员。</p>
       <p v-else-if="roleCode" class="sub" style="overflow-wrap:anywhere">
-        {{ roles.find(r=>r.code===roleCode)?.actions.join('、') || '未列出授权动作' }}
+        {{ permissionListText(roles.find(r=>r.code===roleCode)?.actions) || '未列出授权权限' }}
       </p>
       <label>
         过期时间（可选，留空表示长期有效）

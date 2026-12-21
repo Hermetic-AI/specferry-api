@@ -73,6 +73,11 @@ API 文档页（Swagger UI）：启动后打开 `http://127.0.0.1:8080/docs`（�
 | `GET/POST /api/v1/projects/{p}/members`、`PATCH/DELETE .../members/{u}`、`GET .../effective-permissions` | 成员列表、授予/调整/移除项目角色、解释有效权限来源；最后一个管理员保护 409 `LAST_ADMIN_PROTECTED` |
 | `GET /api/v1/audits` | 审计分页查询（projectId/workspaceId/actorId/action/resource/trace/from/to + page/size），需 `audit.read` |
 | `POST /api/v1/projects/{p}/doc-shares` | 创建选中接口的只读快照。登录后提交 `{title, documents}`，每次 1–1000 个接口，最多 16 MiB。本地项目用 `local`，在线项目使用项目 UUID 并要求 `docs.publish`。201 返回 `{id, token}`，令牌仅显示一次。 |
+| `GET /api/v1/admin/*`、`GET /api/v1/admin/users/{userId}/access`、`GET /api/v1/admin/access/check` | 用户与权限管理（docs/24）：概览、账号增删改查（临时密码只显示一次）、重置密码（首登强制改密 403 `PASSWORD_CHANGE_REQUIRED`）、强制下线、平台管理员授予/取消（不能对自己、最后一个启用的平台管理员不能取消/停用 409 `LAST_ADMIN_PROTECTED`）、开放注册开关、三层权限清单与账号访问概览/权限检查。全部要求平台管理员；审计跨空间可查。 |
+| `GET/POST/PUT/DELETE /api/v1/workspaces/{id}/roles` | 角色清单与自定义角色（docs/24 三层拆分）：`kind=SPACE`（空间角色，权限只有 4 项空间权限）与 `kind=PROJECT`（项目角色；`projectId` 非空为项目专属角色）；builtin 只读，自定义角色只能从本层权限里选，使用中的角色不能删除。 |
+| `GET/POST/PATCH/DELETE /api/v1/workspaces/{id}/members` | 空间成员两字段（docs/24）：`spaceRole`（不传即空间成员）与 `projectRole`（空间内项目角色，继承到全部项目）；移出空间用 DELETE。角色变更后对方需重新登录。 |
+| `POST /api/v1/auth/providers/{code}/login` · `GET .../start` · `GET .../callback` | 第三方登录（docs/25）：自定义登录接口（账号密码交由对方系统校验，首次登录自动建号并套用默认角色）与 OpenID Connect（授权码流程）。匿名免 CSRF；失败对外统一 401，原因只进审计。登录方式是实例上的一条配置，由管理接口维护。 |
+| `GET/POST/PUT/DELETE /api/v1/admin/login-providers` · `PUT .../{id}/state` · `GET .../capabilities` · `POST .../test` | 登录方式管理（docs/25，要求平台管理员）：两种内置类型（CUSTOM_HTTP / OIDC），全部用配置描述；客户端密钥加密保存（读取只回「已设置」）；删除有绑定账号时 409；测试连接用当场输入的账号现场测，不落库不回令牌。 |
 | `GET /api/v1/projects/{p}/doc-shares`、`DELETE .../doc-shares/{id}` | 查询个人分享列表（ID、标题、接口数和创建时间）或按 ID 撤销。权限要求同创建，限创建者本人操作。 |
 | `GET /api/v1/public/doc-shares/{token}` | 任何持有链接的人均可读取该快照，后续编辑不会同步。撤销后或项目归档期间返回 404。请在分享前检查说明、路径和示例中是否包含敏感内容，部署时避免在访问日志记录分享令牌。 |
 | `POST /api/v1/projects/{p}/lines/{l}/changes` | 变更提交（docs/01 §4），需 `contract.write`。请求头 `Idempotency-Key`（UUID），体为 `{expectedRev, changes:[{op: upsert/delete, object/id, ifDigest?}]}`。同键同体重放原 revision 与原提交根摘要（同时返回 `currentRev/currentRootHash`），同键异体 409；无效果提交也保留幂等回执；水位不符 409 `EXPECTED_REV_MISMATCH`；目标不存在 422 `OBJECT_NOT_FOUND`；同请求重复对象 422；提交前按最终对象集做父子/成环/单例/HTTP 必填字段校验。 |

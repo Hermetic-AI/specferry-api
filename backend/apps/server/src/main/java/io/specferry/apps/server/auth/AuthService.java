@@ -35,10 +35,11 @@ public interface AuthService {
     LoginResult login(String username, String password, String clientIp);
 
     /**
-     * @param userId      平台用户 ID
-     * @param username    登录名
-     * @param displayName 展示名
+     * @param userId             平台用户 ID
+     * @param username           登录名
+     * @param displayName        展示名
+     * @param mustChangePassword 首登强制改密标记；为 true 时会话带标记，仅放行改密相关请求（docs/24 §4.4）
      */
-    record LoginResult(ObjectId userId, String username, String displayName) {
+    record LoginResult(ObjectId userId, String username, String displayName, boolean mustChangePassword) {
     }
 }

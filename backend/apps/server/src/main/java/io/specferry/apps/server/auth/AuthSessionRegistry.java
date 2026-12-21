@@ -90,6 +90,34 @@ public class AuthSessionRegistry {
     }
 
     /**
+     * 撤销指定用户除保留会话外的全部会话（docs/24 §4.4：本人改密后撤销「其他」会话，当前会话保留）。
+     *
+     * @param userId 平台用户 ID
+     * @param keepSessionId 保留（不撤销）的会话 ID，通常为当前会话
+     * @return 被撤销的会话数量
+     */
+    public int revokeOthers(ObjectId userId, String keepSessionId) {
+        Objects.requireNonNull(userId, "userId must not be null");
+        Set<String> sessionIds = sessionsByUser.get(userId);
+        if (sessionIds == null || sessionIds.isEmpty()) {
+            return 0;
+        }
+        Instant now = Instant.now();
+        int revoked = 0;
+        for (String sessionId : sessionIds) {
+            if (sessionId.equals(keepSessionId)) {
+                continue;
+            }
+            userBySession.remove(sessionId);
+            revokedAt.put(sessionId, now);
+            sessionsByUser.get(userId).remove(sessionId);
+            revoked++;
+        }
+        purgeRevokedIfNeeded(now);
+        return revoked;
+    }
+
+    /**
      * 会话是否已被撤销。
      *
      * @param sessionId 会话 ID

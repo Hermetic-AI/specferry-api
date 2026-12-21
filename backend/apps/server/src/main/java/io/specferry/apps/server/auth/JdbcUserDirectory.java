@@ -15,7 +15,7 @@ public class JdbcUserDirectory implements UserDirectory {
 
     /** 按登录名查询用户（不限状态，供审计归属等场景）。 */
     private static final String SELECT_BY_SUBJECT =
-            "SELECT u.id, u.display_name FROM " + AuthSchema.TABLE_IDENTITY + " i"
+            "SELECT u.id, u.display_name, u.must_change_password FROM " + AuthSchema.TABLE_IDENTITY + " i"
                     + " JOIN " + AuthSchema.TABLE_USER_ACCOUNT + " u ON u.id = i.user_id"
                     + " WHERE i.issuer = ? AND i.subject = ?";
 
@@ -33,7 +33,8 @@ public class JdbcUserDirectory implements UserDirectory {
     public Optional<UserRecord> byUsername(String username) {
         List<UserRecord> rows = jdbcTemplate.query(SELECT_BY_SUBJECT, (rs, rowNum) -> new UserRecord(
                 ObjectId.fromBytes(rs.getBytes("id")),
-                rs.getString("display_name")),
+                rs.getString("display_name"),
+                rs.getBoolean("must_change_password")),
                 AuthSchema.ISSUER_LOCAL, username);
         return rows.isEmpty() ? Optional.empty() : Optional.of(rows.get(0));
     }
@@ -42,7 +43,8 @@ public class JdbcUserDirectory implements UserDirectory {
     public UserRecord requireByUsername(String username) {
         List<UserRecord> rows = jdbcTemplate.query(SELECT_ACTIVE_BY_SUBJECT, (rs, rowNum) -> new UserRecord(
                 ObjectId.fromBytes(rs.getBytes("id")),
-                rs.getString("display_name")),
+                rs.getString("display_name"),
+                rs.getBoolean("must_change_password")),
                 AuthSchema.ISSUER_LOCAL, username, AuthSchema.STATE_ACTIVE);
         if (rows.isEmpty()) {
             // 对外统一 401，不区分「不存在」与「已停用」（docs/04 §3）

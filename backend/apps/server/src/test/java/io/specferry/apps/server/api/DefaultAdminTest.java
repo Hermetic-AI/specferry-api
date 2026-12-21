@@ -64,7 +64,7 @@ class DefaultAdminTest {
                         {"username":"test.developer","password":"test-only"}
                         """)).andExpect(status().isCreated());
         String workspace = workspaces.create("admin", "研发", "engineering").workspaceId();
-        workspaces.add("admin", workspace, developer, "developer");
+        workspaces.add("admin", workspace, developer, null, "developer");
         var request = new ProjectCreateRequestDto(workspace, "catalog", "目录");
         assertThat(directory.listWorkspaces(developer)).singleElement()
                 .matches(view -> !view.canCreateProject());

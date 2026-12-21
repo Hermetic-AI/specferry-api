@@ -26,19 +26,20 @@ dependencyResolutionManagement {
 
 rootProject.name = 'specferry'
 
-// 轻量起步：只保留有实现的模块。待建模块（core:merge、adapters:file|git|http|ws|sse|auth-local、
-// tooling:formats、apps:agent|cli）在其工单开工时再加回，目标布局见 docs/00 §4 与 README。
+// 只保留有实现的模块；目标布局见 docs/00 §4 与 README。
 include(
         'contract',
         'core:model',
         'core:merge',
         'core:policy',
         'core:runner',
+        'adapters:file',
         'adapters:git',
         'adapters:http',
         'adapters:mysql',
         'tooling:docs',
         'tooling:formats',
+        'apps:agent',
         'apps:server',
         'testkit',
 )

@@ -69,7 +69,7 @@ export const destinations: Destination[] = [
 
 /** Web 顶栏与桌面侧栏共用直达页，其余页面只在项目菜单中提供。 */
 export const topSections: readonly string[] = ['api', 'catalog', 'models', 'canvas']
-export const standalone: readonly string[] = ['docs', 'sync', 'history', 'formats', 'envs', 'team', 'settings','projects']
+export const standalone: readonly string[] = ['docs', 'sync', 'history', 'formats', 'envs', 'team', 'settings','projects','admin']
 export type SideSection = 'tree' | 'test' | 'none'
 export function sideSection(k: string): SideSection {
   if (k === 'catalog') return 'none' // 协议中心：内容即全量清单，不再侧栏
@@ -179,8 +179,8 @@ export const useSession = defineStore('session', () => {
     if (k === 'login') return true
     if (!platform().isOnline && !desktopApi()) return false
     if (k === 'projects') return true
-    // 集合设置页不在 destinations 导航清单里，随接口文档权限开放
-    if (k === 'collection') return !platform().isOnline && can('read')
+    // 集合设置页不在 destinations 导航清单里，随接口文档权限开放（在线项目也开放：配置存本机，P0·08）
+    if (k === 'collection') return can('read')
     if (platform().isOnline) {
       const p = platform()
       switch (k) {
@@ -206,6 +206,9 @@ export const useSession = defineStore('session', () => {
           // 在线团队页可达：管理员按 member.manage / audit.read 看到管理操作；
           // 只读成员看到无权限说明与本人有效权限，不展示演示数据。
           return p.isOnline
+        case 'admin':
+          // 用户与权限（独立页）：仅在线且平台管理员可见入口；页面自己兜底 403 / 无权限视角。
+          return p.isOnline && p.user?.instanceAdmin === true
         default:
           return false
       }

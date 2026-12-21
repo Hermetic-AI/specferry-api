@@ -34,6 +34,9 @@ public class SessionLifecycleFilter extends OncePerRequestFilter {
     /** 会话属性：最近访问时间（空闲超时起点）。 */
     public static final String ATTR_LAST_ACCESS_AT = "specferry.auth.lastAccessAt";
 
+    /** 会话属性：首登强制改密标记（docs/24 §4.4），由登录成功时按 {@code must_change_password} 写入。 */
+    public static final String ATTR_MUST_CHANGE_PASSWORD = "specferry.auth.mustChangePassword";
+
     private static final String JSON_UTF8 = "application/json;charset=UTF-8";
 
     private final AuthSessionRegistry sessionRegistry;
@@ -113,17 +116,45 @@ public class SessionLifecycleFilter extends OncePerRequestFilter {
             return;
         }
         session.setAttribute(ATTR_LAST_ACCESS_AT, now);
+        // 首登强制改密（docs/24 §4.4）：只放行本人改密、当前用户与登出，其余一律 403。
+        if (Boolean.TRUE.equals(session.getAttribute(ATTR_MUST_CHANGE_PASSWORD))
+                && !isPasswordChangeAllowed(request)) {
+            writeForbidden(response, ApiError.PASSWORD_CHANGE_REQUIRED, "首次登录须先修改密码");
+            return;
+        }
         chain.doFilter(request, response);
     }
 
-    /** 登录/引导端点：允许旧会话失效后继续完成重新登录。 */
+    /** 强制改密期间放行的请求：改密、当前用户、登出。 */
+    private static boolean isPasswordChangeAllowed(HttpServletRequest request) {
+        return switch (request.getMethod()) {
+            case "GET" -> matches(request, AuthController.PATH_ME);
+            case "PUT" -> matches(request, AuthController.PATH_PASSWORD);
+            case "POST" -> matches(request, AuthController.PATH_LOGOUT);
+            default -> false;
+        };
+    }
+
+    private static boolean matches(HttpServletRequest request, String path) {
+        String uri = request.getRequestURI();
+        String contextPath = request.getContextPath();
+        if (contextPath != null && !contextPath.isEmpty() && uri != null && uri.startsWith(contextPath)) {
+            uri = uri.substring(contextPath.length());
+        }
+        return path.equals(uri);
+    }
+
+    /** 登录/引导端点：允许旧会话失效后继续完成重新登录（第三方登录入口同一待遇，docs/25 §4.3）。 */
     private static boolean isPublicAuthEndpoint(HttpServletRequest request) {
         String path = request.getRequestURI();
         String contextPath = request.getContextPath();
         if (contextPath != null && !contextPath.isEmpty() && path != null && path.startsWith(contextPath)) {
             path = path.substring(contextPath.length());
         }
-        return AuthController.PATH_REGISTER.equals(path) || AuthController.PATH_LOGIN.equals(path) || AuthController.PATH_BOOTSTRAP.equals(path);
+        return AuthController.PATH_REGISTER.equals(path) || AuthController.PATH_LOGIN.equals(path)
+                || AuthController.PATH_BOOTSTRAP.equals(path)
+                || (io.specferry.apps.server.api.ExternalAuthController.PATH_PROVIDER_LOGIN.equals(path)
+                        && "POST".equals(request.getMethod()));
     }
 
     private static void invalidate(HttpSession session) {
@@ -135,13 +166,21 @@ public class SessionLifecycleFilter extends OncePerRequestFilter {
     }
 
     private void writeUnauthenticated(HttpServletResponse response, String message) throws IOException {
+        writeProblem(response, HttpServletResponse.SC_UNAUTHORIZED, ApiError.UNAUTHENTICATED, message);
+    }
+
+    private void writeForbidden(HttpServletResponse response, String code, String message) throws IOException {
+        writeProblem(response, HttpServletResponse.SC_FORBIDDEN, code, message);
+    }
+
+    private void writeProblem(HttpServletResponse response, int status, String code, String message) throws IOException {
         if (response.isCommitted()) {
             return;
         }
         SecurityContextHolder.clearContext();
-        response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
+        response.setStatus(status);
         response.setContentType(JSON_UTF8);
         response.setCharacterEncoding(StandardCharsets.UTF_8.name());
-        objectMapper.writeValue(response.getWriter(), ApiError.of(ApiError.UNAUTHENTICATED, message));
+        objectMapper.writeValue(response.getWriter(), ApiError.of(code, message));
     }
 }

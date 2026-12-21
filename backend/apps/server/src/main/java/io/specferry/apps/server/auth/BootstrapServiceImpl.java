@@ -40,17 +40,6 @@ public class BootstrapServiceImpl implements BootstrapService {
     private static final String MARK_BOOTSTRAP_USED =
             "UPDATE " + AuthSchema.TABLE_INSTANCE_BOOTSTRAP + " SET used_at = ? WHERE code_hash = ?";
 
-    private static final String INSERT_USER =
-            "INSERT INTO " + AuthSchema.TABLE_USER_ACCOUNT + "(id, display_name, state, created_at)"
-                    + " VALUES (?, ?, ?, ?)";
-
-    private static final String INSERT_IDENTITY =
-            "INSERT INTO " + AuthSchema.TABLE_IDENTITY + "(user_id, issuer, subject, password_hash)"
-                    + " VALUES (?, ?, ?, ?)";
-
-    private static final String SELECT_IDENTITY_BY_SUBJECT =
-            "SELECT COUNT(*) FROM " + AuthSchema.TABLE_IDENTITY + " WHERE issuer = ? AND subject = ?";
-
     private static final String SELECT_WORKSPACE_BY_SLUG =
             "SELECT id FROM " + AuthSchema.TABLE_WORKSPACE + " WHERE slug = ?";
 
@@ -65,7 +54,8 @@ public class BootstrapServiceImpl implements BootstrapService {
             "SELECT id FROM " + AuthSchema.TABLE_ROLE + " WHERE workspace_id = ? AND code = ? AND builtin = TRUE";
 
     private static final String INSERT_ROLE =
-            "INSERT INTO " + AuthSchema.TABLE_ROLE + "(workspace_id, id, code, builtin) VALUES (?, ?, ?, TRUE)";
+            "INSERT INTO " + AuthSchema.TABLE_ROLE + "(workspace_id, id, code, builtin, kind, display_name)"
+                    + " VALUES (?, ?, ?, TRUE, ?, ?)";
 
     private static final String INSERT_ROLE_ACTION =
             "INSERT INTO " + AuthSchema.TABLE_ROLE_ACTION + "(role_id, action) VALUES (?, ?)"
@@ -83,11 +73,24 @@ public class BootstrapServiceImpl implements BootstrapService {
 
     private final AuthAuditRecorder auditRecorder;
 
+    /** 开放注册开关（docs/24 §4.4）：数据库行优先，回落配置，默认关闭。 */
+    private final io.specferry.apps.server.service.InstanceSettingService settings;
+
+    /** 密码最短长度（配置 specferry.auth.min-password-length，默认 8；本机为 3）。 */
+    private final int minPasswordLength;
+
+    /** 建号写入（docs/25 §4.2 抽取）：写 user_account + identity（Argon2id 摘要），本类委托之。 */
+    private final io.specferry.apps.server.service.AccountProvisioningService provisioning;
+
     public BootstrapServiceImpl(JdbcTemplate jdbcTemplate, PasswordEncoder passwordEncoder,
-            AuthAuditRecorder auditRecorder) {
+            AuthAuditRecorder auditRecorder, io.specferry.apps.server.service.InstanceSettingService settings,
+            int minPasswordLength, io.specferry.apps.server.service.AccountProvisioningService provisioning) {
         this.jdbcTemplate = Objects.requireNonNull(jdbcTemplate, "jdbcTemplate must not be null");
         this.passwordEncoder = Objects.requireNonNull(passwordEncoder, "passwordEncoder must not be null");
         this.auditRecorder = Objects.requireNonNull(auditRecorder, "auditRecorder must not be null");
+        this.settings = settings;
+        this.minPasswordLength = minPasswordLength;
+        this.provisioning = Objects.requireNonNull(provisioning, "provisioning must not be null");
     }
 
     @Override
@@ -140,8 +143,8 @@ public class BootstrapServiceImpl implements BootstrapService {
         if (hasInstanceAdmin() || jdbcTemplate.queryForObject("SELECT EXISTS(SELECT 1 FROM user_account)", Boolean.class)) {
             return false;
         }
-        if (password == null || password.isBlank() || password.length() < MIN_PASSWORD_LENGTH || password.length() > 128) {
-            throw new IllegalArgumentException("初始管理员密码须为 3–128 位");
+        if (password == null || password.isBlank() || password.length() < minPasswordLength || password.length() > 128) {
+            throw new IllegalArgumentException("初始管理员密码须为 " + minPasswordLength + "–128 位");
         }
         var result = createAccount("admin", "超级管理员", password, LocalDateTime.now(ZoneOffset.UTC));
         auditRecorder.record(result.workspaceId(), AuthSchema.ACTION_AUTH_BOOTSTRAP,
@@ -152,11 +155,15 @@ public class BootstrapServiceImpl implements BootstrapService {
     @Override
     @Transactional
     public void register(String username, String password) {
+        if (settings != null && !settings.allowRegister()) {
+            // docs/24 §4.4：关闭后只有平台管理员能创建账号（403 语义）
+            throw new org.springframework.security.access.AccessDeniedException("开放注册已关闭");
+        }
         if (username == null || !username.matches("[a-zA-Z0-9_.-]{1,48}")) {
             throw new BootstrapRequestException("username", "用户名限 1–48 位字母、数字、点、下划线或短横线");
         }
-        if (password == null || password.isBlank() || password.length() < MIN_PASSWORD_LENGTH || password.length() > 128) {
-            throw new BootstrapRequestException("password", "密码长度须为 3–128 位");
+        if (password == null || password.isBlank() || password.length() < minPasswordLength || password.length() > 128) {
+            throw new BootstrapRequestException("password", "密码长度须为 " + minPasswordLength + "–128 位");
         }
         try {
             insertAccount(username, username, password, LocalDateTime.now(ZoneOffset.UTC));
@@ -166,19 +173,9 @@ public class BootstrapServiceImpl implements BootstrapService {
     }
 
     private ObjectId insertAccount(String username, String displayName, String password, LocalDateTime now) {
-        // d. 登录名占用预检（identity UNIQUE(issuer,subject) 兜底并发）
-        if (countBySubject(username) > 0) {
-            throw new BootstrapRequestException("username", "登录名已存在");
-        }
-
-        // e. user_account + identity（Argon2id 摘要，docs/04 §3）
-        ObjectId userId = ObjectId.newId();
-        jdbcTemplate.update(INSERT_USER, userId.toBytes(), displayName,
-                AuthSchema.STATE_ACTIVE, now);
-        jdbcTemplate.update(INSERT_IDENTITY, userId.toBytes(), AuthSchema.ISSUER_LOCAL,
-                username, passwordEncoder.encode(password));
-
-        return userId;
+        // d. 登录名占用预检 + e. user_account + identity（Argon2id 摘要，docs/04 §3）——委托给
+        // AccountProvisioningService（docs/25 §4.2 抽取，行为与原实现一致）
+        return provisioning.createLocalAccount(username, displayName, password, now);
     }
 
     private BootstrapResult createAccount(String username, String displayName, String password, LocalDateTime now) {
@@ -189,9 +186,9 @@ public class BootstrapServiceImpl implements BootstrapService {
         jdbcTemplate.update(INSERT_MEMBER, workspaceId.toBytes(), userId.toBytes(),
                 AuthSchema.STATE_ACTIVE, now);
 
-        // g. 内置角色：admin（全部权限码）与 developer（docs/04 §2.1 P0 子集）
+        // g. 内置角色：admin（全部项目权限码）与 developer（docs/24 §2：角色只拿本层权限）
         ObjectId adminRoleId = resolveOrCreateRole(workspaceId, AuthSchema.ROLE_ADMIN);
-        grantActions(adminRoleId, Action.values());
+        grantActions(adminRoleId, Action.ofTier(Action.Tier.PROJECT));
         ObjectId developerRoleId = resolveOrCreateRole(workspaceId, AuthSchema.ROLE_DEVELOPER);
         grantActions(developerRoleId, DEVELOPER_ACTIONS.toArray(Action[]::new));
 
@@ -199,17 +196,21 @@ public class BootstrapServiceImpl implements BootstrapService {
         jdbcTemplate.update(INSERT_ROLE_BINDING, workspaceId.toBytes(), AuthSchema.SUBJECT_TYPE_USER,
                 userId.toBytes(), AuthSchema.SCOPE_TYPE_WORKSPACE, workspaceId.toBytes(), adminRoleId.toBytes());
 
+        // i. 平台管理员（docs/24 §4.1）：引导管理员 / 首启管理员即平台管理员，V14 起落在 instance_admin
+        jdbcTemplate.update("INSERT INTO " + AuthSchema.TABLE_INSTANCE_ADMIN
+                + "(user_id, granted_by, granted_at) VALUES (?, NULL, UTC_TIMESTAMP(6))", userId.toBytes());
+
         return new BootstrapResult(userId, username, displayName, workspaceId);
     }
 
     /** 请求级校验：密码长度下限（Bean Validation 覆盖 API 路径，这里兜底服务直调场景）。 */
-    private static void validate(BootstrapCommand command) {
+    private void validate(BootstrapCommand command) {
         Objects.requireNonNull(command, "command must not be null");
         requireText(command.code(), "code");
         requireText(command.username(), "username");
         requireText(command.displayName(), "displayName");
-        if (command.password() == null || command.password().length() < MIN_PASSWORD_LENGTH) {
-            throw new BootstrapRequestException("password", "密码至少 " + MIN_PASSWORD_LENGTH + " 位");
+        if (command.password() == null || command.password().length() < minPasswordLength) {
+            throw new BootstrapRequestException("password", "密码至少 " + minPasswordLength + " 位");
         }
     }
 
@@ -217,12 +218,6 @@ public class BootstrapServiceImpl implements BootstrapService {
         if (value == null || value.isBlank()) {
             throw new BootstrapRequestException(field, field + " 不能为空");
         }
-    }
-
-    private long countBySubject(String username) {
-        Long count = jdbcTemplate.queryForObject(SELECT_IDENTITY_BY_SUBJECT, Long.class,
-                AuthSchema.ISSUER_LOCAL, username);
-        return count == null ? 0L : count;
     }
 
     private ObjectId resolveOrCreateWorkspace() {
@@ -237,7 +232,7 @@ public class BootstrapServiceImpl implements BootstrapService {
         return workspaceId;
     }
 
-    /** 查询空间内同码内置角色，不存在时创建；返回角色 ID。 */
+    /** 查询空间内同码内置角色，不存在时创建；返回角色 ID。内置角色只拿本层权限（docs/24 §2）。 */
     private ObjectId resolveOrCreateRole(ObjectId workspaceId, String code) {
         List<byte[]> existing = jdbcTemplate.query(SELECT_BUILTIN_ROLE,
                 (rs, rowNum) -> rs.getBytes("id"), workspaceId.toBytes(), code);
@@ -245,7 +240,10 @@ public class BootstrapServiceImpl implements BootstrapService {
             return ObjectId.fromBytes(existing.get(0));
         }
         ObjectId roleId = ObjectId.newId();
-        jdbcTemplate.update(INSERT_ROLE, workspaceId.toBytes(), roleId.toBytes(), code);
+        String kind = AuthSchema.ROLE_SPACE_ADMIN.equals(code) ? "SPACE" : "PROJECT";
+        String label = AuthSchema.ROLE_SPACE_ADMIN.equals(code) ? "空间管理员"
+                : AuthSchema.ROLE_ADMIN.equals(code) ? "项目管理员" : "开发者";
+        jdbcTemplate.update(INSERT_ROLE, workspaceId.toBytes(), roleId.toBytes(), code, kind, label);
         return roleId;
     }
 

@@ -78,12 +78,12 @@ public class ProjectManagementServiceImpl implements ProjectManagementService {
                     + " JOIN workspace w ON w.id = wm.workspace_id AND w.state = 'ACTIVE'"
                     + " WHERE wm.workspace_id = ? AND wm.user_id = ? AND wm.state = 'ACTIVE'";
 
-    /** 未指定 workspaceId：取当前用户第一个可管理空间，优先 default 空间。 */
+    /** 未指定 workspaceId：取当前用户第一个可管理空间（持有任一空间权限），优先 default 空间。 */
     private static final String SELECT_FIRST_ACTIVE_WORKSPACE =
             "SELECT wm.workspace_id FROM workspace_member wm"
                     + " JOIN workspace w ON w.id = wm.workspace_id AND w.state = 'ACTIVE'"
                     + " WHERE wm.user_id = ? AND wm.state = 'ACTIVE'"
-                    + " AND " + WorkspaceRoles.IS_ADMIN
+                    + " AND " + WorkspaceRoles.MANAGE_ANY
                     + " ORDER BY CASE WHEN w.slug = 'default' THEN 0 ELSE 1 END, wm.joined_at ASC, w.id ASC"
                     + " LIMIT 1";
 
@@ -388,11 +388,13 @@ public class ProjectManagementServiceImpl implements ProjectManagementService {
 
     private ObjectId resolveCreationWorkspace(ObjectId actorId, ObjectId requestedWorkspace) {
         if (requestedWorkspace != null) {
-            List<byte[]> rows = jdbc().query(SELECT_ACTIVE_MEMBERSHIP + " AND " + WorkspaceRoles.IS_ADMIN,
+            // docs/24 §4.2 第二批：新建项目按空间权限码判定，不再按「角色名叫 admin」
+            List<byte[]> rows = jdbc().query(SELECT_ACTIVE_MEMBERSHIP + " AND "
+                            + WorkspaceRoles.hasSpaceAction(Action.PROJECT_CREATE.code()),
                     (rs, rowNum) -> rs.getBytes("workspace_id"),
                     requestedWorkspace.toBytes(), actorId.toBytes());
             if (rows.isEmpty()) {
-                throw new AccessDeniedException("仅空间管理员可新建项目");
+                throw new AccessDeniedException("需要「新建项目」权限");
             }
             return requestedWorkspace;
         }

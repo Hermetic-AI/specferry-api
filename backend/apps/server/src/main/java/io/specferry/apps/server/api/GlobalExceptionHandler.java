@@ -219,6 +219,12 @@ public class GlobalExceptionHandler {
         return respond(HttpStatus.CONFLICT, ApiError.of("WORKSPACE_CONFLICT", ex.getMessage()));
     }
 
+    /** docs/25：登录方式冲突——标识重复、已有绑定账号时删除、FILE 预置被改删（409）。 */
+    @ExceptionHandler(io.specferry.apps.server.service.LoginProviderConflictException.class)
+    public ResponseEntity<ApiError> loginProviderConflict(io.specferry.apps.server.service.LoginProviderConflictException ex) {
+        return respond(HttpStatus.CONFLICT, ApiError.of(ApiError.LOGIN_PROVIDER_CONFLICT, ex.getMessage()));
+    }
+
     /** P1-03：项目 slug 冲突或唯一约束冲突（409 PROJECT_CONFLICT）。 */
     @ExceptionHandler(ProjectConflictException.class)
     public ResponseEntity<ApiError> projectConflict(ProjectConflictException ex) {
@@ -259,6 +265,12 @@ public class GlobalExceptionHandler {
     /** P1-04：成员不存在（404，无权知道存在性的资源统一 404）。 */
     @ExceptionHandler(MemberNotFoundException.class)
     public ResponseEntity<ApiError> memberNotFound(MemberNotFoundException ex) {
+        return respond(HttpStatus.NOT_FOUND, ApiError.of(ApiError.NOT_FOUND, ex.getMessage()));
+    }
+
+    /** docs/24：平台账号不存在（404）。 */
+    @ExceptionHandler(io.specferry.apps.server.service.InstanceUserNotFoundException.class)
+    public ResponseEntity<ApiError> instanceUserNotFound(io.specferry.apps.server.service.InstanceUserNotFoundException ex) {
         return respond(HttpStatus.NOT_FOUND, ApiError.of(ApiError.NOT_FOUND, ex.getMessage()));
     }
 

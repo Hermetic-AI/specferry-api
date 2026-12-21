@@ -16,7 +16,8 @@ public class ProfileService {
         this.jdbc = jdbc;
     }
 
-    public record Profile(String userId, String username, String displayName, String email, String avatar) {}
+    public record Profile(String userId, String username, String displayName, String email, String avatar,
+            boolean instanceAdmin, boolean mustChangePassword) {}
 
     public record Update(
             @NotBlank String expectedUserId,
@@ -35,9 +36,13 @@ public class ProfileService {
     }
 
     public Profile current(AuthenticatedUser user) {
-        return jdbc.query("SELECT display_name, contact_email, avatar FROM user_account WHERE id = ? AND state = ?",
+        return jdbc.query("""
+                        SELECT u.display_name, u.contact_email, u.avatar, u.must_change_password,
+                          EXISTS (SELECT 1 FROM instance_admin ia WHERE ia.user_id = u.id) AS admin
+                        FROM user_account u WHERE u.id = ? AND u.state = ?""",
                 (rs, i) -> new Profile(user.userId().value(), user.username(), rs.getString("display_name"),
-                        rs.getString("contact_email"), rs.getString("avatar")),
+                        rs.getString("contact_email"), rs.getString("avatar"),
+                        rs.getBoolean("admin"), rs.getBoolean("must_change_password")),
                 user.userId().toBytes(), AuthSchema.STATE_ACTIVE)
                 .stream().findFirst().orElseThrow(() -> new AuthenticationFailed("AUTH_UNKNOWN_SUBJECT"));
     }

@@ -60,15 +60,94 @@ public class AuthAutoConfiguration {
     }
 
     @Bean
+    public InstanceAdminGuard instanceAdminGuard(JdbcTemplate jdbcTemplate, AuthAuditRecorder auditRecorder) {
+        return new JdbcInstanceAdminGuard(jdbcTemplate, auditRecorder);
+    }
+
+    @Bean
+    public io.specferry.apps.server.service.InstanceSettingService instanceSettingService(JdbcTemplate jdbcTemplate,
+            @org.springframework.beans.factory.annotation.Value("${specferry.auth.allow-register:false}")
+            boolean allowRegisterDefault) {
+        return new io.specferry.apps.server.service.InstanceSettingService(jdbcTemplate, allowRegisterDefault);
+    }
+
+    @Bean
+    public PasswordService passwordService(JdbcTemplate jdbcTemplate, PasswordEncoder passwordEncoder,
+            AuthAuditRecorder auditRecorder,
+            @org.springframework.beans.factory.annotation.Value("${specferry.auth.min-password-length:8}")
+            int minPasswordLength) {
+        return new PasswordService(jdbcTemplate, passwordEncoder, auditRecorder, minPasswordLength);
+    }
+
+    @Bean
+    public io.specferry.apps.server.service.InstanceUserManagementService instanceUserManagementService(
+            JdbcTemplate jdbcTemplate, PasswordEncoder passwordEncoder, AuthAuditRecorder auditRecorder,
+            AuthSessionRegistry sessionRegistry, InstanceAdminGuard guard,
+            @org.springframework.beans.factory.annotation.Value("${specferry.auth.min-password-length:8}")
+            int minPasswordLength) {
+        return new io.specferry.apps.server.service.impl.InstanceUserManagementServiceImpl(
+                jdbcTemplate, passwordEncoder, auditRecorder, sessionRegistry, guard, minPasswordLength);
+    }
+
+    @Bean
     public AuthService authService(IdentityProvider identityProvider, UserDirectory userDirectory,
             LoginRateLimiter rateLimiter, AuthAuditRecorder auditRecorder) {
         return new AuthServiceImpl(identityProvider, userDirectory, rateLimiter, auditRecorder);
     }
 
+    /** 会话建立（docs/25 §4.2 抽取）：本地登录与第三方登录复用同一套。 */
+    @Bean
+    public SessionService sessionService(AuthSessionRegistry sessionRegistry) {
+        return new SessionService(sessionRegistry);
+    }
+
+    /** 账号与身份写入（docs/25 §4.2 抽取）：引导兑换与第三方自动建号共用。 */
+    @Bean
+    public io.specferry.apps.server.service.AccountProvisioningService accountProvisioningService(
+            JdbcTemplate jdbcTemplate, PasswordEncoder passwordEncoder) {
+        return new io.specferry.apps.server.service.AccountProvisioningService(jdbcTemplate, passwordEncoder);
+    }
+
+    /** 登录方式管理（docs/25 §4.2）：CRUD、配置校验与客户端密钥加解密。 */
+    @Bean
+    public io.specferry.apps.server.auth.external.LoginProviderService loginProviderService(JdbcTemplate jdbcTemplate,
+            com.fasterxml.jackson.databind.ObjectMapper objectMapper,
+            ObjectProvider<io.specferry.apps.server.crypto.EnvelopeCryptoService> crypto,
+            AuthAuditRecorder auditRecorder,
+            @org.springframework.beans.factory.annotation.Value("${specferry.public-url:}") String publicUrl) {
+        return new io.specferry.apps.server.auth.external.LoginProviderService(jdbcTemplate, objectMapper,
+                crypto.getIfAvailable(), auditRecorder, publicUrl);
+    }
+
+    /** 第三方登录主流程（docs/25 §4.4）：调连接器 → 找到或创建账号 → 建会话。 */
+    @Bean
+    public io.specferry.apps.server.auth.external.ExternalLoginService externalLoginService(
+            io.specferry.apps.server.auth.external.LoginProviderService loginProviderService,
+            LoginRateLimiter rateLimiter, AuthAuditRecorder auditRecorder,
+            io.specferry.apps.server.service.AccountProvisioningService provisioning, SessionService sessionService,
+            JdbcTemplate jdbcTemplate, com.fasterxml.jackson.databind.ObjectMapper objectMapper) {
+        return new io.specferry.apps.server.auth.external.ExternalLoginService(loginProviderService, rateLimiter,
+                auditRecorder, provisioning, sessionService, jdbcTemplate, objectMapper);
+    }
+
+    /** 部署配置预置的登录方式（docs/25 §4.4）：启动时按 code 幂等导入；未配置预置时为空跑 runner。
+     *  {@code LoginProviderProperties} 经主类的 {@code @ConfigurationPropertiesScan} 注册。 */
+    @Bean
+    public org.springframework.boot.ApplicationRunner loginProviderFileImporter(
+            io.specferry.apps.server.auth.external.LoginProviderProperties properties,
+            io.specferry.apps.server.auth.external.LoginProviderService loginProviderService,
+            com.fasterxml.jackson.databind.ObjectMapper objectMapper) {
+        return new io.specferry.apps.server.auth.external.LoginProviderFileImporter(properties,
+                loginProviderService, objectMapper);
+    }
+
     @Bean
     public BootstrapService bootstrapService(JdbcTemplate jdbcTemplate, PasswordEncoder passwordEncoder,
-            AuthAuditRecorder auditRecorder) {
-        return new BootstrapServiceImpl(jdbcTemplate, passwordEncoder, auditRecorder);
+            AuthAuditRecorder auditRecorder, io.specferry.apps.server.service.InstanceSettingService settings,
+            @org.springframework.beans.factory.annotation.Value("${specferry.auth.min-password-length:8}")
+            int minPasswordLength, io.specferry.apps.server.service.AccountProvisioningService provisioning) {
+        return new BootstrapServiceImpl(jdbcTemplate, passwordEncoder, auditRecorder, settings, minPasswordLength,
+                provisioning);
     }
 
     @Bean

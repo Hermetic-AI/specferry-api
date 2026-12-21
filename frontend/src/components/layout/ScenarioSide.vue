@@ -21,7 +21,8 @@ const apis = platform.isOnline ? useOnlineApis() : useApis()
 const scenarios = useActiveScenarios()
 const project = useProject()
 const ui = useUi()
-const page = computed(() => String(route.name ?? ''))
+// 画布并入测试页（P1·13）：/test?edit=canvas 时画布导航项保持高亮
+const page = computed(() => (route.name === 'test' && route.query.edit === 'canvas') ? 'canvas' : String(route.name ?? ''))
 
 const editingId = ref<string | null>(null)
 const renameDraft = ref('')

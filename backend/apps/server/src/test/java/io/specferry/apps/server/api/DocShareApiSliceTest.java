@@ -73,7 +73,7 @@ class DocShareApiSliceTest {
 
     @BeforeEach
     void actor() {
-        when(users.requireByUsername("user")).thenReturn(new UserDirectory.UserRecord(actor, "用户"));
+        when(users.requireByUsername("user")).thenReturn(new UserDirectory.UserRecord(actor, "用户", false));
     }
 
     @Test

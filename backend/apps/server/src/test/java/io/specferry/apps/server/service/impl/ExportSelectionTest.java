@@ -54,7 +54,7 @@ class ExportSelectionTest {
     void previewAndDownloadRequireTheSameScopeRevisionAndOneOfTheCandidates() {
         var first = operation("1");
         var second = operation("2");
-        when(users.requireByUsername("member")).thenReturn(new UserDirectory.UserRecord(actor, "member"));
+        when(users.requireByUsername("member")).thenReturn(new UserDirectory.UserRecord(actor, "member", false));
         when(store.head(project, line)).thenReturn(Optional.of(new LineHead(3L, ObjectDigest.emptyRoot())));
         when(store.loadAtRevision(project, line, 3L)).thenReturn(List.of(second, first));
         String p = project.value();

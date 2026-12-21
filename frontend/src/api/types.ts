@@ -1,9 +1,20 @@
 /** 平台服务端（apps:server）DTO 契约；字段以服务端 dto 目录为准。 */
 
+/** 第三方登录方式摘要（/meta 匿名返回，只列已启用的；登录页据此渲染入口）。 */
+export interface LoginProviderSummary {
+  code: string
+  kind: 'CUSTOM_HTTP' | 'OIDC' | string
+  displayName: string
+}
+
 export interface MetaResponse {
   name: string
   version: string
   apiVersion: string
+  /** 开放注册开关（匿名）；登录页据此决定是否显示「注册账号」。 */
+  allowRegister?: boolean
+  /** 已启用的第三方登录方式。 */
+  loginProviders?: LoginProviderSummary[]
 }
 
 export interface MeResponse {
@@ -12,6 +23,10 @@ export interface MeResponse {
   username: string
   email?: string | null
   avatar?: AvatarStyle
+  /** 平台管理员：顶栏「用户与权限」入口显隐与 /admin 页可达性只看它。 */
+  instanceAdmin?: boolean
+  /** 首登强制改密：为 true 时除改密外的请求返回 403 PASSWORD_CHANGE_REQUIRED。 */
+  mustChangePassword?: boolean
 }
 
 export type AvatarStyle = 'portrait' | 'blue' | 'teal' | 'violet' | 'amber' | 'rose'

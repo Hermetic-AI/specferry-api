@@ -70,7 +70,7 @@ public class AuthServiceImpl implements AuthService {
         UserDirectory.UserRecord record = userDirectory.requireByUsername(username);
         auditRecorder.record(null, AuthSchema.ACTION_AUTH_LOGIN, Effect.ALLOW, REASON_LOGIN_OK,
                 identity.userId(), null, null);
-        return new LoginResult(identity.userId(), username, record.displayName());
+        return new LoginResult(identity.userId(), username, record.displayName(), record.mustChangePassword());
     }
 
     private void onLoginFailure(String username, String clientIp, AuthenticationFailed failure) {

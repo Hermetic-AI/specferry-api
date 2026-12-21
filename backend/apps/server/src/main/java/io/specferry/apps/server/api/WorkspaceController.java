@@ -25,9 +25,12 @@ public class WorkspaceController {
 
     public record SpaceInput(@NotBlank @Size(max = 255) String displayName,
                              @NotBlank @Pattern(regexp = "[a-z0-9][a-z0-9_-]{0,159}") String slug) {}
+    /** docs/24 §4.3 第二批：入参拆成两个角色字段。spaceRole 不传即空间成员；projectRole 不传即不授予。 */
     public record MemberInput(@NotBlank @Size(max = 160) String username,
-                              @NotBlank @Pattern(regexp = "admin|developer") String role) {}
-    public record RoleInput(@NotBlank @Pattern(regexp = "admin|developer") String role) {}
+                              @Size(max = 64) String spaceRole,
+                              @Size(max = 64) String projectRole) {}
+    public record RoleInput(@Size(max = 64) String spaceRole,
+                            @Size(max = 64) String projectRole) {}
 
     @GetMapping("/management")
     public List<Space> management(Authentication auth) {
@@ -74,20 +77,54 @@ public class WorkspaceController {
 
     @PostMapping("/{id}/members")
     public Map<String, Boolean> add(@PathVariable String id, @Valid @RequestBody MemberInput body, Authentication auth) {
-        service.add(auth.getName(), id, body.username().trim(), body.role());
+        service.add(auth.getName(), id, body.username().trim(), body.spaceRole(), body.projectRole());
         return Map.of("ok", true);
     }
 
     @PatchMapping("/{id}/members/{userId}")
     public Map<String, Boolean> change(@PathVariable String id, @PathVariable String userId,
                                       @Valid @RequestBody RoleInput body, Authentication auth) {
-        service.change(auth.getName(), id, userId, body.role());
+        service.change(auth.getName(), id, userId, body.spaceRole(), body.projectRole());
         return Map.of("ok", true);
     }
 
     @DeleteMapping("/{id}/members/{userId}")
     public Map<String, Boolean> remove(@PathVariable String id, @PathVariable String userId, Authentication auth) {
-        service.change(auth.getName(), id, userId, null);
+        service.remove(auth.getName(), id, userId);
         return Map.of("ok", true);
+    }
+
+    /** 角色清单（docs/24 §4.3 第二批）。kind = SPACE 或 PROJECT；projectId 过滤出可用在该项目的角色。 */
+    @GetMapping("/{id}/roles")
+    public List<WorkspaceManagementService.RoleView> roles(@PathVariable String id,
+            @RequestParam(name = "kind", required = false) String kind,
+            @RequestParam(name = "projectId", required = false) String projectId, Authentication auth) {
+        return service.roles(auth.getName(), id, kind, projectId);
+    }
+
+    @PostMapping("/{id}/roles")
+    public WorkspaceManagementService.RoleView createRole(@PathVariable String id,
+            @Valid @RequestBody RoleBody body, Authentication auth) {
+        return service.createRole(auth.getName(), id, body.toInput());
+    }
+
+    @PutMapping("/{id}/roles/{roleId}")
+    public WorkspaceManagementService.RoleView updateRole(@PathVariable String id, @PathVariable String roleId,
+            @Valid @RequestBody RoleBody body, Authentication auth) {
+        return service.updateRole(auth.getName(), id, roleId, body.toInput());
+    }
+
+    @DeleteMapping("/{id}/roles/{roleId}")
+    public Map<String, Boolean> deleteRole(@PathVariable String id, @PathVariable String roleId, Authentication auth) {
+        service.deleteRole(auth.getName(), id, roleId);
+        return Map.of("ok", true);
+    }
+
+    /** 角色入参。kind = SPACE / PROJECT；projectId 非空 = 只属于该项目的专属角色。 */
+    public record RoleBody(String code, String kind, String displayName, String description, String projectId,
+                           List<String> actions) {
+        WorkspaceManagementService.RoleInput toInput() {
+            return new WorkspaceManagementService.RoleInput(code, kind, displayName, description, projectId, actions);
+        }
     }
 }

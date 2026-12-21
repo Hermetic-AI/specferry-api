@@ -66,7 +66,7 @@ class ChangeServiceImplLimitsTest {
     @BeforeEach
     void stubActor() {
         when(userDirectory.requireByUsername(PRINCIPAL))
-                .thenReturn(new UserDirectory.UserRecord(USER_ID, "Alice"));
+                .thenReturn(new UserDirectory.UserRecord(USER_ID, "Alice", false));
     }
 
     private static ObjectNode documentObject(String title) {

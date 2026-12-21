@@ -205,3 +205,84 @@ export function roleLabel(code: string): string {
       return code
   }
 }
+
+/** 审计动作中文名（账号与角色管理类事件）；权限类动作回落到 permissionLabel。 */
+const AUDIT_ACTION_LABELS: Record<string, string> = {
+  'auth.login': '登录',
+  'auth.logout': '退出登录',
+  'auth.bootstrap': '初始化引导',
+  'auth.password_change': '修改自己的密码',
+  'user.create': '新建账号',
+  'user.update': '编辑资料',
+  'user.disable': '停用账号',
+  'user.enable': '启用账号',
+  'user.auto_provision': '第三方登录自动建号',
+  'user.password_reset': '重置密码',
+  'user.sessions_revoke': '强制下线',
+  'instance_admin.grant': '授予平台管理员',
+  'instance_admin.revoke': '取消平台管理员',
+  'setting.update': '修改安全设置',
+  'workspace.member_add': '添加空间成员',
+  'workspace.member_update': '调整空间角色',
+  'workspace.inherit': '调整空间内项目角色',
+  'workspace.member_remove': '移除空间成员',
+  'workspace.role_update': '修改空间角色权限',
+  'workspace.update': '修改空间设置',
+  'project.role_create': '新建项目角色',
+  'project.role_update': '修改项目角色权限',
+  'member.grant': '项目专属授权',
+  'member.role_change': '调整项目专属角色',
+  'member.remove': '移除项目专属角色',
+  'project.create': '新建项目',
+  'project.update': '编辑项目',
+  'project.archive': '归档项目',
+  'project.restore': '恢复项目',
+  'line.create': '新建协作线',
+  'docs.publish': '发布文档站',
+  'docs.share': '创建外链',
+}
+
+/** 审计动作显示文本：已知动作显示中文，权限类动作显示权限中文名，编码不上屏。 */
+export function auditActionLabel(action: string): string {
+  const known = AUDIT_ACTION_LABELS[action]
+  if (known) return known
+  if (action.startsWith('login_provider.')) return '登录方式维护'
+  if (action in PROJECT_ACTION_LABELS) return PROJECT_ACTION_LABELS[action] ?? action
+  return action
+}
+
+/**
+ * 项目权限码 → 中文名的权威映射（18 项）。
+ * 成员页面拿不到 /admin/permissions 时用它兜底，编码不出现在可见文本里。
+ */
+export const PROJECT_ACTION_LABELS: Record<string, string> = {
+  'contract.read': '读取接口与文档',
+  'contract.write': '编辑接口结构',
+  'manual.write': '修改人工说明',
+  'test.write': '编辑样例与测试',
+  'request.run': '普通环境运行',
+  'environment.use': '使用环境',
+  'environment.manage': '管理环境配置',
+  'production.run': '生产环境运行',
+  'secret.use': '使用密钥',
+  'secret.rotate': '轮换密钥',
+  'project.export': '导出项目',
+  'project.sync': 'Git 同步',
+  'docs.publish': '发布文档站',
+  'docs.share': '创建外链',
+  'proposal.create': '提交变更提案',
+  'proposal.approve': '批准变更',
+  'member.manage': '管理项目',
+  'audit.read': '查看项目审计',
+}
+
+/** 权限动作中文名：映射表未收录时返回「未知权限」。 */
+export function permissionLabel(code: string): string {
+  return PROJECT_ACTION_LABELS[code] ?? '未知权限'
+}
+
+/** 把权限编码清单渲染成中文顿串（有效权限列 / 弹窗说明共用）。 */
+export function permissionListText(codes: string[] | undefined | null): string {
+  if (!codes?.length) return ''
+  return codes.map(permissionLabel).join('、')
+}

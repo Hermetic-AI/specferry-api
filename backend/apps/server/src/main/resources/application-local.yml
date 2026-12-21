@@ -1,1 +1,7 @@
 SPECFERRY_ADMIN_PASSWORD: "1234"
+
+# 本机开发：开放注册默认开（docs/24 待确认 3），密码最短长度保持 3（存量 1234 等短密码可用）
+specferry:
+  auth:
+    allow-register: true
+    min-password-length: 3

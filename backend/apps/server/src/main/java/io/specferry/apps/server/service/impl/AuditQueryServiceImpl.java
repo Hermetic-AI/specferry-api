@@ -72,13 +72,17 @@ public class AuditQueryServiceImpl implements AuditQueryService {
     private final ObjectProvider<JdbcTemplate> jdbcTemplateProvider;
     private final ObjectProvider<UserDirectory> userDirectoryProvider;
     private final ObjectProvider<ProjectAccessGuard> accessGuardProvider;
+    // docs/24 §4.2：平台管理员可查全部空间的审计；数据面的 audit.read 判定不经过这里。
+    private final ObjectProvider<io.specferry.apps.server.auth.InstanceAdminGuard> instanceAdminGuardProvider;
 
     public AuditQueryServiceImpl(ObjectProvider<JdbcTemplate> jdbcTemplateProvider,
             ObjectProvider<UserDirectory> userDirectoryProvider,
-            ObjectProvider<ProjectAccessGuard> accessGuardProvider) {
+            ObjectProvider<ProjectAccessGuard> accessGuardProvider,
+            ObjectProvider<io.specferry.apps.server.auth.InstanceAdminGuard> instanceAdminGuardProvider) {
         this.jdbcTemplateProvider = jdbcTemplateProvider;
         this.userDirectoryProvider = userDirectoryProvider;
         this.accessGuardProvider = accessGuardProvider;
+        this.instanceAdminGuardProvider = instanceAdminGuardProvider;
     }
 
     @Override
@@ -102,6 +106,8 @@ public class AuditQueryServiceImpl implements AuditQueryService {
         }
 
         ObjectId actorId = requireActor(principalName);
+        io.specferry.apps.server.auth.InstanceAdminGuard instanceAdmin = instanceAdminGuardProvider.getIfAvailable();
+        boolean platformAdmin = instanceAdmin != null && instanceAdmin.isAdmin(actorId);
         ObjectId project = blankToNull(filter.projectId()) == null ? null
                 : parseObjectId(filter.projectId(), FIELD_PROJECT_ID);
         ObjectId workspace = blankToNull(filter.workspaceId()) == null ? null
@@ -112,10 +118,11 @@ public class AuditQueryServiceImpl implements AuditQueryService {
                 : parseObjectId(filter.resourceId(), FIELD_RESOURCE_ID);
 
         ObjectId effectiveWorkspace;
+        boolean allWorkspaces = false;
         if (project != null) {
-            // 指定项目：经守卫校验 audit.read（拒绝入审计）
+            // 指定项目：经守卫校验 audit.read（拒绝入审计）；平台管理员在管理面放行（docs/24 §4.2）
             ProjectAccessGuard guard = accessGuardProvider.getIfAvailable();
-            if (guard != null) {
+            if (guard != null && !platformAdmin) {
                 guard.authorize(project, actorId, Action.AUDIT_READ);
             }
             effectiveWorkspace = findProjectWorkspace(project);
@@ -125,6 +132,10 @@ public class AuditQueryServiceImpl implements AuditQueryService {
             if (workspace != null && !workspace.equals(effectiveWorkspace)) {
                 throw new ChangeValidationException(FIELD_WORKSPACE_ID, "与项目所属空间不一致");
             }
+        } else if (platformAdmin) {
+            // 平台管理员：不指定空间时跨全部空间查询（docs/24 §4.3）
+            effectiveWorkspace = workspace;
+            allWorkspaces = workspace == null;
         } else {
             effectiveWorkspace = workspace != null ? workspace : resolveDefaultWorkspace(actorId);
             if (!isActiveWorkspaceMember(effectiveWorkspace, actorId)) {
@@ -135,9 +146,14 @@ public class AuditQueryServiceImpl implements AuditQueryService {
             }
         }
 
-        StringBuilder where = new StringBuilder(" WHERE workspace_id = ?");
         List<Object> params = new ArrayList<>();
-        params.add(effectiveWorkspace.toBytes());
+        StringBuilder where;
+        if (allWorkspaces) {
+            where = new StringBuilder(" WHERE 1 = 1");
+        } else {
+            where = new StringBuilder(" WHERE workspace_id = ?");
+            params.add(effectiveWorkspace.toBytes());
+        }
         if (project != null) {
             where.append(" AND project_id = ?");
             params.add(project.toBytes());

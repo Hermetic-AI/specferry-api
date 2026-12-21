@@ -1273,6 +1273,29 @@ function createApiStore(transient: boolean) {
   const execKind = computed<ExecKind>(() => kindOf(items.value[current.value]?.m ?? 'GET'))
   /** 集合运行器勾选项（接口下标集合；自动化测试页与场景侧栏共享，A07/F05） */
   const runnerSelected = ref<Set<number>>(new Set())
+  /**
+   * 批量运行级认证覆盖（测试页运行栏「认证」临时指定，P0·08）：
+   * 仅在批量运行期间生效；接口自带凭据的显式配置优先，其余接口临时套用。
+   * 值不落盘、不写入报告 / 导出；运行结束后由运行器清除。
+   */
+  const runAuthOverride = ref<{ type: string; token?: string; cfg?: AuthConfig } | null>(null)
+  function setRunAuthOverride(v: { type: string; token?: string; cfg?: AuthConfig } | null): void {
+    runAuthOverride.value = v
+  }
+  function clearRunAuthOverride(): void {
+    runAuthOverride.value = null
+  }
+  /**
+   * 认证步骤（测试页「运行前先取 token」，P1·16）：运行时先单独调用该接口，
+   * 按路径提取字段存入运行变量并自动以 Bearer 注入后续请求；运行结束清除。
+   */
+  const runAuthStep = ref<{ apiId: string; path: string; varName: string } | null>(null)
+  function setRunAuthStep(v: { apiId: string; path: string; varName: string } | null): void {
+    runAuthStep.value = v
+  }
+  function clearRunAuthStep(): void {
+    runAuthStep.value = null
+  }
   const historyList = ref<HistoryRow[]>(
     transient ? [] : saved.history?.length
       ? saved.history
@@ -1825,10 +1848,33 @@ function createApiStore(transient: boolean) {
     const x = items.value[idx]
     if (!x) return { type: '无需认证', token: '', cfg: {}, source: '系统默认' }
     const src = authSourceAt(idx)
+    const R = (s?: string): string => (s ? resolveAt(s, idx, extraRun, envIdx) : '')
+    // 运行级覆盖（P0·08）：接口自带凭据（Bearer / Basic / API Key…）优先；
+    // 「无需认证」（含导入默认）视为未单独配置，让位给本次运行的临时认证
+    const ov = runAuthOverride.value
+    const hasOwnCredential = src.source === '本接口显式配置' && src.auth !== '无需认证'
+    if (ov && !hasOwnCredential) {
+      return {
+        type: ov.type || '无需认证',
+        token: R(ov.token ?? ''),
+        source: '本次运行临时指定',
+        cfg: {
+          username: R(ov.cfg?.username ?? ''),
+          password: R(ov.cfg?.password ?? ''),
+          apiKeyName: R(ov.cfg?.apiKeyName ?? ''),
+          apiKeyValue: R(ov.cfg?.apiKeyValue ?? ''),
+          apiKeyIn: ov.cfg?.apiKeyIn ?? 'header',
+          jwtToken: R(ov.cfg?.jwtToken ?? ''),
+          jwtSecret: R(ov.cfg?.jwtSecret ?? ''),
+          jwtPayload: R(ov.cfg?.jwtPayload ?? ''),
+          oauth2Token: R(ov.cfg?.oauth2Token ?? ''),
+          oauth2TokenType: R(ov.cfg?.oauth2TokenType ?? '') || 'Bearer',
+        },
+      }
+    }
     let type = src.auth || '无需认证'
     if (type === '继承集合') type = '无需认证'
     const cfg = src.cfg ?? {}
-    const R = (s?: string): string => (s ? resolveAt(s, idx, extraRun, envIdx) : '')
     return {
       type,
       token: R(src.token),
@@ -6612,6 +6658,14 @@ function createApiStore(transient: boolean) {
     secretRefNotice,
     /** 集合运行器勾选项（测试页 / 场景侧栏共享） */
     runnerSelected,
+    /** 批量运行级认证覆盖（测试页「认证」临时指定；运行结束清除，P0·08） */
+    runAuthOverride,
+    setRunAuthOverride,
+    clearRunAuthOverride,
+    /** 认证步骤（运行前先取 token；运行结束清除，P1·16） */
+    runAuthStep,
+    setRunAuthStep,
+    clearRunAuthStep,
     /** WS 连接状态与显式断开（A10） */
     wsOpen,
     disconnectWs,

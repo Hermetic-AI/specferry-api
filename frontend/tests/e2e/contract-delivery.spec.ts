@@ -132,7 +132,9 @@ test('网页忽略旧的本地偏好和导入链接，不能写入本地集合',
   await expect(page.locator('#importPanel')).toHaveCount(0)
   await expect(page.locator('.flow-choice')).toContainText('交付测试')
   await page.goto('/collection')
-  await expect(page).toHaveURL(/\/settings$/)
+  // P0·08：在线项目（含网页端）开放集合设置；集合认证等配置按账号存本机、不上传，
+  // 不写本地集合，页面上也不会出现本地集合专属的「导出本地备份」。
+  await expect(page).toHaveURL(/\/collection$/)
   await expect(page.getByText('导出本地备份')).toHaveCount(0)
 })
 
@@ -243,6 +245,8 @@ test('同一环境换地址只重跑失败行，原报告不变', async ({ page 
   await expect(page.locator('.runConfirm')).toContainText('b.specferry.test')
   expect(hits).toHaveLength(2)
   await page.getByRole('button', { name: /运行 1 个请求/ }).click()
+  // 运行结束留在测试页，报告历史切到「运行记录」查看
+  await page.locator('.tabs button').filter({ hasText: '运行记录' }).click()
   await expect(page.locator('#content')).toContainText('历史报告（2）')
   await expect(page.locator('#content')).toContainText(/1 项\s*· 1 通过/)
   expect(hits.filter((x) => x.startsWith('https://b.'))).toEqual(['https://b.specferry.test/b'])

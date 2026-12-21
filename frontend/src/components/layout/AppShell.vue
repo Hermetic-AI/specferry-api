@@ -37,7 +37,8 @@ const viewKey = computed(() =>
 const { sideOpen, sideCollapsed, toggleSide, closeSide, resetTransient } = useShell()
 const contentEl = ref<HTMLElement | null>(null)
 
-const page = computed(() => String(route.name ?? ''))
+// 画布并入测试页（P1·13）：/test?edit=canvas 时画布导航项保持高亮
+const page = computed(() => (route.name === 'test' && route.query.edit === 'canvas') ? 'canvas' : String(route.name ?? ''))
 watch(()=>[route.name,route.query.create,platform.authChecked,dataSource.onlineSnapshot.value],()=>{
   if(route.name!=='api'||route.query.create!=='http'||!platform.authChecked)return
   if(!platform.isOnline){void router.replace('/login');return}

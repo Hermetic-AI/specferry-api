@@ -65,8 +65,32 @@ specferry:
   public-url: ${SPECFERRY_PUBLIC_URL:}
   docs-url: ${SPECFERRY_DOCS_URL:}
   crypto:
-    # 服务端数据密钥的信封加密主密钥，Base64 文本；只经环境变量或 Compose secrets 提供
+    # 服务端数据密钥的信封加密主密钥，Base64 文本；只经环境变量或 Compose secrets 提供。
+    # 登录方式的客户端密钥（docs/25 §4.1）经它加密保存：未配置时保存含密钥的 OIDC 登录方式会得到
+    # 明确的 422，不会悄悄存成明文；自定义登录接口通常没有密钥，不受影响。
     master-key: ${SPECFERRY_CRYPTO_MASTER_KEY:}
+  auth:
+    external:
+      # OIDC 回调后的跳转目标（docs/25 §4.3）：成功回工作台，失败回登录页带 error 参数。
+      # public-url 为空时跳本域相对路径。
+      workbench-path: ${SPECFERRY_EXTERNAL_WORKBENCH_PATH:/}
+      login-path: ${SPECFERRY_EXTERNAL_LOGIN_PATH:/login}
+    # 部署配置预置的登录方式（docs/25 §4.4，可选）：启动时按 code 幂等导入，页面上显示为
+    # 「由部署配置维护」（只能停用/启用）。接口配置经 config-file（推荐 Compose secrets 挂载）或
+    # config-inline 提供；密钥类的值经环境变量或 Compose secrets 注入，不落配置文件。
+    # 示例（占位地址只作说明）：
+    # providers:
+    #   - code: corp
+    #     kind: CUSTOM_HTTP
+    #     display-name: 企业账号
+    #     enabled: true
+    #     config-file: /run/secrets/corp-login-provider.json
+    #     provision:
+    #       auto-create: true
+    #       space: order-platform
+    #       space-role: member
+    #       project-role: developer
+    providers: []
   limits:
     # 资源限额（P1-07）：超限在服务入口拒绝，超大请求由 RequestSizeLimitFilter 直接 413
     max-import-bytes: ${SPECFERRY_LIMIT_MAX_IMPORT_BYTES:10485760}

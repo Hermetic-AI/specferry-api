@@ -247,6 +247,10 @@ export interface RunRow {
   assertions: AssertionDetail[]
   scriptError?: string
   logs: string[]
+  /** 响应正文（已脱敏；仅运行期间留存用于详情查看，超长截断，不写入持久化与导出） */
+  responseBody?: string
+  /** 响应正文被截断标记 */
+  responseBodyTruncated?: boolean
   error?: string
   /** 行开始时间 ISO */
   startedAt: string

@@ -21,7 +21,11 @@ const apis = useApis()
 const platform = usePlatform()
 const { run } = useActions()
 
-const page = computed(() => String(route.name ?? ''))
+// 画布并入测试页（P1·13）：/test?edit=canvas 时画布导航项保持高亮
+const page = computed(() => {
+  if (route.name === 'test' && route.query.edit === 'canvas') return 'canvas'
+  return String(route.name ?? '')
+})
 const web = computed(() => session.device === 'web')
 
 const primaryLinks = computed(() =>
@@ -139,6 +143,8 @@ function openExecPop(anchor: EventTarget | null | undefined): void {
       <i class="line"></i>
       <button class="plain projectHome" :class="{here:page==='projects'}" aria-label="空间与项目" @click="run('go:projects')"><AppIcon name="boxes" :size="16"/><span>空间与项目</span></button>
       <ProjectMenu />
+      <!-- 用户与权限：仅在线模式下的平台管理员可见（D-24 §4.7） -->
+      <button v-if="session.canOpen('admin')" class="plain projectHome" aria-label="用户与权限" :class="{here:page==='admin'}" @click="run('go:admin')"><AppIcon name="lock-keyhole" :size="16"/><span>用户与权限</span></button>
       <button v-if="session.canOpen('docs')" class="plain projectHome" aria-label="文档管理" :class="{here:page==='docs'}" @click="run('go:docs')"><AppIcon name="book-open" :size="16"/><span>文档管理</span></button>
       <span class="grow"></span>
       <!-- 模式由运行形态决定（浏览器=网页端，桌面壳=桌面端），运行界面不提供切换 -->
@@ -189,6 +195,8 @@ function openExecPop(anchor: EventTarget | null | undefined): void {
       <i class="line"></i>
       <button class="plain projectHome" :class="{here:page==='projects'}" aria-label="空间与项目" @click="run('go:projects')"><AppIcon name="boxes" :size="16"/><span>空间与项目</span></button>
       <ProjectMenu />
+      <!-- 用户与权限：仅在线模式下的平台管理员可见（D-24 §4.7） -->
+      <button v-if="session.canOpen('admin')" class="plain projectHome" aria-label="用户与权限" :class="{here:page==='admin'}" @click="run('go:admin')"><AppIcon name="lock-keyhole" :size="16"/><span>用户与权限</span></button>
       <nav class="webnav" aria-label="网页端导航">
         <button
           v-for="d in primaryLinks"

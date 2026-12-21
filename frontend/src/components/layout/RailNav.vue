@@ -13,7 +13,11 @@ const session = useSession()
 const ui = useUi()
 const { run } = useActions()
 
-const page = computed(() => String(route.name ?? ''))
+// 画布并入测试页（P1·13）：/test?edit=canvas 时画布导航项保持高亮
+const page = computed(() => {
+  if (route.name === 'test' && route.query.edit === 'canvas') return 'canvas'
+  return String(route.name ?? '')
+})
 
 const nav = computed(() => session.pagesForRole().filter((d) => topSections.includes(d.key)))
 </script>

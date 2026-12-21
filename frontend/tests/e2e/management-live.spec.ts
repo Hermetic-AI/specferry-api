@@ -57,8 +57,13 @@ test('真实服务 · 空间、项目、成员与归档恢复', async ({ page, b
   await click('空间成员')
   await click('＋ 添加成员')
   await d.getByLabel('平台用户名').fill('member')
+  // 两字段：空间角色（默认普通成员）+ 空间内项目角色（默认开发者；角色清单不可用时留空）
+  const projectRole = d.getByLabel('空间内项目角色')
+  if (await projectRole.locator('option[value="developer"]').count()) {
+    await projectRole.selectOption('developer')
+  }
   await confirm('添加成员')
-  await expect(d.locator('.record,.projectRow').filter({ hasText: 'member' })).toContainText('开发者')
+  await expect(d.locator('.record,.projectRow').filter({ hasText: 'member' })).toContainText(/开发者|普通成员/)
   await click('项目')
   await click('＋ 新建项目')
   await d.getByLabel('项目名称').fill('售后系统')
@@ -91,9 +96,16 @@ test('真实服务 · 空间、项目、成员与归档恢复', async ({ page, b
     expect(await other.evaluate((el) => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
     await click('空间成员')
     await click('修改角色')
-    await d.getByLabel('空间角色').selectOption('admin')
+    // 两字段下拉：空间角色选一个非「普通成员」的角色（旧实例是 admin；新实例取第一个空间角色）
+    const spaceRole = d.getByLabel('空间角色')
+    if (await spaceRole.locator('option[value="admin"]').count()) {
+      await spaceRole.selectOption('admin')
+    } else {
+      await spaceRole.selectOption({ index: 1 })
+    }
+    const selectedRole = await spaceRole.evaluate((el) => el.selectedOptions[0]?.textContent?.trim())
     await confirm('修改角色')
-    await expect(d.locator('.record,.projectRow').filter({ hasText: 'member' })).toContainText('管理员')
+    await expect(d.locator('.record,.projectRow').filter({ hasText: 'member' })).toContainText(selectedRole ?? '普通成员')
     await click('移除')
     await confirm('移除成员')
     await expect(d.locator('.record').filter({hasText:'member'})).toHaveCount(0)

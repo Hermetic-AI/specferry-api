@@ -56,7 +56,7 @@ test('画布配置传值、条件和缺值阻断，刷新后运行', async ({ pa
     return route.fulfill({ json: { data: { id: 'emp-212' }, state: 'ready' } })
   })
   await page.goto('/test?canvas=1')
-  await expect(page).toHaveURL(/\/canvas$/)
+  await expect(page).toHaveURL(/edit=canvas/)
   await expect(page.locator('#rail').getByRole('button', { name: '接口画布' })).toHaveClass(
     /active/,
   )

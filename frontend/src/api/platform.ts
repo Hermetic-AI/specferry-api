@@ -49,6 +49,25 @@ export const platformApi = {
       suppressUnauthorized: true,
     }),
 
+  /** 第三方登录（自定义登录接口类型）：匿名免 CSRF；成功即建立会话，响应同 /auth/login。 */
+  externalLogin: (providerCode: string, body: LoginRequest) =>
+    http.post<MeResponse>(`/v1/auth/providers/${encodeURIComponent(providerCode)}/login`, body, {
+      csrf: false,
+      timeoutMs: 20000,
+      suppressUnauthorized: true,
+    }),
+
+  /** OpenID Connect 登录入口：整页跳转到服务端授权地址，回调后回到工作台。 */
+  providerStartUrl: (providerCode: string) =>
+    apiUrl(`/v1/auth/providers/${encodeURIComponent(providerCode)}/start`),
+
+  /** 本人改密（含首登强制改密）；成功返回更新后的 Profile。 */
+  changePassword: (body: { currentPassword: string; newPassword: string }) =>
+    http.put<MeResponse>('/v1/auth/password', body, {
+      suppressForbidden: true,
+      timeoutMs: 15000,
+    }),
+
   me: (signal?: AbortSignal) =>
     http.get<MeResponse>('/v1/auth/me', {
       signal,

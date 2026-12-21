@@ -641,38 +641,7 @@ export const usePlatform = defineStore('platform', () => {
     const { token, controller } = resetRead()
     try {
       const account = await platformApi.login({ username: username.trim(), password })
-      const ensureCurrent = () => {
-        if (token !== epoch) {
-          throw sessionError('登录期间会话或服务已切换，请确认当前账号后重试', 'LOGIN_INTERRUPTED')
-        }
-      }
-      ensureCurrent()
-      // 登录响应只说明密码已通过，回读当前用户才能确认浏览器或桌面端已保留会话。
-      let me: MeResponse
-      try {
-        me = await platformApi.me(controller.signal)
-      } catch (err) {
-        ensureCurrent()
-        if (isApiError(err) && err.status === 401) {
-          throw sessionError('账号验证已通过，但会话未生效。请检查站点 Cookie 和代理配置后重试。', 'SESSION_NOT_ESTABLISHED', err.traceId)
-        }
-        throw err
-      }
-      ensureCurrent()
-      if (!me?.userId || me.userId !== account?.userId) {
-        throw sessionError('当前会话与登录账号不一致，请刷新后确认账号。')
-      }
-      user.value = me
-      sessionState.value = 'active'
-      authChecked.value = true
-      expiredNotified = false
-      contextStale.value = false
-      lastError.value = null
-      markServerOk()
-      const res = await loadContext(token, controller)
-      ensureCurrent()
-      if (res.failures.length) contextStale.value = true
-      return me
+      return await finishLogin(account, token, controller)
     } catch (err) {
       if (token === epoch) {
         authChecked.value = true
@@ -680,6 +649,79 @@ export const usePlatform = defineStore('platform', () => {
       }
       throw err
     }
+  }
+
+  /**
+   * 第三方登录的收尾：服务端 /auth/providers/{code}/login 已建立会话并返回账号，
+   * 这里与本地登录共用同一套「回读 me → 确认会话 → 装载上下文」流程。
+   */
+  async function completeExternalLogin(account: MeResponse): Promise<MeResponse> {
+    const { token, controller } = resetRead()
+    try {
+      return await finishLogin(account, token, controller)
+    } catch (err) {
+      if (token === epoch) {
+        authChecked.value = true
+        recordError(err, { silent: true })
+      }
+      throw err
+    }
+  }
+
+  /** 登录收尾（本地与第三方共用）：回读当前用户确认会话已保留，再装载项目与权限上下文。 */
+  async function finishLogin(
+    account: MeResponse,
+    token: number,
+    controller: AbortController,
+  ): Promise<MeResponse> {
+    const ensureCurrent = () => {
+      if (token !== epoch) {
+        throw sessionError('登录期间会话或服务已切换，请确认当前账号后重试', 'LOGIN_INTERRUPTED')
+      }
+    }
+    ensureCurrent()
+    // 登录响应只说明密码已通过，回读当前用户才能确认浏览器或桌面端已保留会话。
+    let me: MeResponse
+    try {
+      me = await platformApi.me(controller.signal)
+    } catch (err) {
+      ensureCurrent()
+      if (isApiError(err) && err.status === 401) {
+        throw sessionError('账号验证已通过，但会话未生效。请检查站点 Cookie 和代理配置后重试。', 'SESSION_NOT_ESTABLISHED', err.traceId)
+      }
+      throw err
+    }
+    ensureCurrent()
+    if (!me?.userId || me.userId !== account?.userId) {
+      throw sessionError('当前会话与登录账号不一致，请刷新后确认账号。')
+    }
+    user.value = me
+    sessionState.value = 'active'
+    authChecked.value = true
+    expiredNotified = false
+    contextStale.value = false
+    lastError.value = null
+    markServerOk()
+    const res = await loadContext(token, controller)
+    ensureCurrent()
+    if (res.failures.length) contextStale.value = true
+    return me
+  }
+
+  /** 本人改密：成功后按响应更新当前账号的强制改密标记（首登拦截随之解除）。 */
+  async function changePassword(
+    currentPassword: string,
+    newPassword: string,
+  ): Promise<MeResponse> {
+    const account = user.value
+    if (!isOnline.value || !account) {
+      throw new Error('当前未登录，请重新登录后再修改密码')
+    }
+    const saved = await platformApi.changePassword({ currentPassword, newPassword })
+    if (user.value === account) {
+      account.mustChangePassword = saved?.mustChangePassword ?? false
+    }
+    return saved
   }
 
   /** 在线状态下刷新项目列表与当前项目上下文；返回结构化结果（成功/部分失败/取消/超时/失败）。 */
@@ -1619,6 +1661,8 @@ export const usePlatform = defineStore('platform', () => {
     refreshMeta,
     refreshContext,
     login,
+    completeExternalLogin,
+    changePassword,
     updateProfile,
     logout,
     selectProject,

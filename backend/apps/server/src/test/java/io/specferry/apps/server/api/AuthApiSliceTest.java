@@ -50,7 +50,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * login/bootstrap 免 CSRF（匿名可访问）也在用例中隐式验证。
  */
 @WebMvcTest(AuthController.class)
-@Import({SecurityConfig.class, TraceIdConfig.class, GlobalExceptionHandler.class})
+@Import({SecurityConfig.class, TraceIdConfig.class, GlobalExceptionHandler.class,
+        io.specferry.apps.server.auth.SessionService.class})
 @org.springframework.test.context.TestPropertySource(properties = "specferry.auth.legacy-bootstrap=true")
 class AuthApiSliceTest {
 
@@ -69,7 +70,7 @@ class AuthApiSliceTest {
     @BeforeEach
     void currentProfile() {
         when(profiles.current(new AuthenticatedUser(ObjectId.of(USER_ID), "alice", "Alice")))
-                .thenReturn(new ProfileService.Profile(USER_ID, "alice", "Alice", null, "portrait"));
+                .thenReturn(new ProfileService.Profile(USER_ID, "alice", "Alice", null, "portrait", false, false));
     }
 
     @MockitoBean
@@ -82,7 +83,7 @@ class AuthApiSliceTest {
     void loginWithoutCsrfDelegatesToServiceAndCreatesSession() throws Exception {
         // login 免 CSRF 且匿名可访问（docs/04 §3）
         when(authService.login(eq("alice"), eq(PASSWORD), anyString()))
-                .thenReturn(new AuthService.LoginResult(ObjectId.of(USER_ID), "alice", "Alice"));
+                .thenReturn(new AuthService.LoginResult(ObjectId.of(USER_ID), "alice", "Alice", false));
 
         MvcResult result = mvc.perform(post(AuthController.PATH_LOGIN)
                         .contentType(MediaType.APPLICATION_JSON)
@@ -100,7 +101,7 @@ class AuthApiSliceTest {
     @Test
     void loginRotatesExistingSessionId() throws Exception {
         when(authService.login(eq("alice"), eq(PASSWORD), anyString()))
-                .thenReturn(new AuthService.LoginResult(ObjectId.of(USER_ID), "alice", "Alice"));
+                .thenReturn(new AuthService.LoginResult(ObjectId.of(USER_ID), "alice", "Alice", false));
         MockHttpSession existing = (MockHttpSession) new org.springframework.mock.web.MockHttpServletRequest()
                 .getSession(true);
         String oldSessionId = existing.getId();
@@ -122,7 +123,7 @@ class AuthApiSliceTest {
     @Test
     void revokedSessionIsRejectedWith401() throws Exception {
         when(authService.login(eq("alice"), eq(PASSWORD), anyString()))
-                .thenReturn(new AuthService.LoginResult(ObjectId.of(USER_ID), "alice", "Alice"));
+                .thenReturn(new AuthService.LoginResult(ObjectId.of(USER_ID), "alice", "Alice", false));
         MvcResult login = mvc.perform(post(AuthController.PATH_LOGIN)
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"username\":\"alice\",\"password\":\"" + PASSWORD + "\"}"))
@@ -147,7 +148,7 @@ class AuthApiSliceTest {
     @Test
     void loginPassesRemoteAddrAsClientIpAndIgnoresRawForwardedHeader() throws Exception {
         when(authService.login(eq("alice"), eq(PASSWORD), eq("203.0.113.7")))
-                .thenReturn(new AuthService.LoginResult(ObjectId.of(USER_ID), "alice", "Alice"));
+                .thenReturn(new AuthService.LoginResult(ObjectId.of(USER_ID), "alice", "Alice", false));
 
         mvc.perform(post(AuthController.PATH_LOGIN)
                         .with(request -> {
@@ -216,7 +217,7 @@ class AuthApiSliceTest {
                     .andExpect(status().isUnprocessableEntity());
         }
         when(profiles.update(user, input))
-                .thenReturn(new ProfileService.Profile(USER_ID, "alice", "小舟", input.email(), input.avatar()));
+                .thenReturn(new ProfileService.Profile(USER_ID, "alice", "小舟", input.email(), input.avatar(), false, false));
         mvc.perform(put(AuthController.PATH_PROFILE).with(auth).with(csrf())
                         .contentType(MediaType.APPLICATION_JSON).content(body))
                 .andExpect(status().isOk())

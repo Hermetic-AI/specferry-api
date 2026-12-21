@@ -50,10 +50,12 @@ class WorkspaceApiSliceTest {
     @Test
     @WithMockUser
     void invalidRoleIsRejectedBeforeMutation() throws Exception {
+        // docs/24 §4.3 第二批：角色编码合法性移到 service 校验（角色表）；控制器只拦非法长度，
+        // 非法请求不得触达 service（变异前拒绝）
         mvc.perform(post("/api/v1/workspaces/w/members").with(csrf()).contentType(MediaType.APPLICATION_JSON)
                 .content("""
-                        {"username":"member","role":"unknown"}
-                        """))
+                        {"username":"member","spaceRole":"%s"}
+                        """.formatted("x".repeat(65))))
                 .andExpect(status().isUnprocessableEntity());
         verifyNoInteractions(service);
     }

@@ -1,0 +1,11 @@
+plugins {
+    id 'java-library'
+}
+
+description = '文件适配：规范 YAML 读写、原子保存、目录布局与本地基线快照'
+
+dependencies {
+    implementation project(':core:model')
+    // docs/01 §2：安全 YAML 1.2 解析（SafeConstructor、拒绝重复键与越界别名）
+    implementation 'org.yaml:snakeyaml'
+}

@@ -15,6 +15,21 @@ export function useEditorApis() {
   return inject(onlineEditor, false) ? useOnlineApis() : useApis()
 }
 
+/**
+ * 在线项目的集合级配置（认证、公共请求头 / 查询、变量等）按账号存本机：
+ * 快照加载时回填，修改后写回 localStorage；不上传服务端，目录结构仍以服务端为准（P0·08）。
+ */
+const ONLINE_COLLECTION_KEY = 'specferry.online.collection.v1:'
+function loadOnlineCollection(ctx: string) {
+  try {
+    const raw = localStorage.getItem(ONLINE_COLLECTION_KEY + ctx)
+    if (!raw) return normalizeCollectionConfig(undefined)
+    return normalizeCollectionConfig(JSON.parse(raw) as Record<string, unknown>)
+  } catch {
+    return normalizeCollectionConfig(undefined)
+  }
+}
+
 // 按服务端父子关系还原目录。没有标签的请求放在根层。
 export function projectRequests(objects: OnlineObjectVM[]) {
   const folders = new Map(objects.filter((o) => o.kind === 'folder').map((o) => [o.id, o]))
@@ -94,6 +109,23 @@ export function useOnlineWorkbench() {
   const groups = ref<string[]>([])
   let context = ''
   let root = ''
+  /** 当前在线集合上下文键（用于本机集合配置的存取；空串表示不在在线项目） */
+  let collectionCtx = ''
+  watch(
+    () => online.collection,
+    (c) => {
+      if (!collectionCtx) return
+      try {
+        localStorage.setItem(
+          ONLINE_COLLECTION_KEY + collectionCtx,
+          JSON.stringify({ ...c, folders: undefined }),
+        )
+      } catch {
+        /* 存储不可用（隐私模式）不影响主流程 */
+      }
+    },
+    { deep: true },
+  )
   // 仅在当前会话保留已编辑的试调值，不写入项目定义或浏览器存储。
   const sessions = new Map<string, {
     items: (Pick<ApiItem, 'id'> & Partial<ApiItem>)[]; opened: number[]; current: number; stars: number[]
@@ -154,9 +186,10 @@ export function useOnlineWorkbench() {
         stars: remap(prior?.stars ?? [...online.stars]),
         closed: [],
         history: same ? online.historyList : [],
-        collection: normalizeCollectionConfig(undefined),
+        collection: loadOnlineCollection(next),
       }, false, same)
       Object.assign(online.collection, { folders: empty })
+      collectionCtx = next
       if (!same) online.resetFilters()
       if (items.length) online.jump(current)
       online.searchGroups = names

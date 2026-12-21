@@ -4,4 +4,4 @@
 *.log
 **/branding.local/
 **/test-results*/
-**/config/application-*.yml
+backend/config/

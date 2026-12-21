@@ -24,7 +24,7 @@ const sources = computed<string[]>(() => {
     :src="src"
     alt=""
     class="customLogo"
-    :class="[lockup && 'lockup', i ? 'darkOnly' : 'lightOnly']"
+    :class="[lockup && 'lockup', sources.length > 1 && (i ? 'darkOnly' : 'lightOnly')]"
   />
   <!-- 原型 logo 内联 SVG（39×39） -->
   <svg v-if="!sources.length" width="39" height="39" viewBox="0 0 40 40" aria-hidden="true">

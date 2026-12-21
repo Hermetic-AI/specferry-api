@@ -1,16 +1,19 @@
 import { expect, test } from '@playwright/test'
 import { existsSync, readFileSync } from 'node:fs'
+import { desktop } from './runtime'
 
 const file = 'branding.local/brand.json'
 const config = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : undefined
 const name: string = config?.fullName ?? config?.name ?? 'SpecFerry'
-
-test('登录、分享、主题和应用图标使用当前构建的品牌', async ({ page }) => {
-  await page.route('**/v1/**', (route) =>
+const meta = (page: import('@playwright/test').Page) =>
+  page.route('**/v1/**', (route) =>
     route.request().url().endsWith('/meta')
       ? route.fulfill({ json: { name: 'SpecFerry', version: '1', apiVersion: 'v1' } })
       : route.fulfill({ status: 401, json: {} }),
   )
+
+test('登录、分享、主题和应用图标使用当前构建的品牌', async ({ page }) => {
+  await meta(page)
   await page.goto('/login')
   await expect(page.locator('.loginShell .identity')).toHaveText(name)
   await expect(page).toHaveTitle((config ? name : '契舟 SpecFerry') + ' · 工作台')
@@ -42,4 +45,18 @@ test('登录、分享、主题和应用图标使用当前构建的品牌', async
   await page.goto('/share#invalid')
   await expect(page.locator('.publicReader header strong')).toHaveText(name)
   await expect(page).toHaveTitle('只读接口文档 · ' + name)
+})
+
+test('桌面端活动栏的标志在两种主题下都可见', async ({ page }) => {
+  await meta(page)
+  await desktop(page)
+  await page.goto('/api')
+  await expect(page.locator('#content')).toContainText('获取订单详情')
+  // 活动栏底色恒为深色，标志始终用浅色版本，不随主题隐藏
+  for (const dark of [false, true]) {
+    await page.evaluate((dark) => document.body.classList.toggle('dark', dark), dark)
+    const logo = page.locator('#rail .brand img.customLogo:visible')
+    await expect(logo).toHaveCount(config ? 1 : 0)
+    if (config) await expect(logo).toHaveJSProperty('complete', true)
+  }
 })

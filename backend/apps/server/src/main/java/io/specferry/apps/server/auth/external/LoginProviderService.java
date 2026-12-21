@@ -334,7 +334,7 @@ public class LoginProviderService {
                 throw new ChangeValidationException("config.userInfo.method", "用户信息请求方法只支持 GET 或 POST");
             }
         }
-        if (!needsToken && isBlank(config.mapping().subject())) {
+        if (!needsToken && !config.subjectFromInputOrDefault() && isBlank(config.mapping().subject())) {
             throw new ChangeValidationException("config.mapping.subject",
                     "没有用户信息接口时，登录响应的映射必须提供账号标识路径");
         }

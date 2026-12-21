@@ -12,26 +12,39 @@ import java.util.Objects;
  * 令牌和一个取用户信息的接口。字段路径用点号（服务端经 Jackson {@code JsonNode.at()} 取值），
  * 密码处理是一个选项而不是一段代码。
  *
- * @param login        登录请求：地址、方法、内容格式、字段取值与固定请求头
- * @param success      成功条件：某字段等于某值（唯一形式，不满足一律失败）
- * @param errorMessage 失败说明字段，只用来写审计，不显示给登录的人
- * @param token        令牌字段；配置了用户信息接口时用它携带令牌
- * @param userInfo     用户信息接口；缺省（null）时只靠登录响应的映射字段
- * @param mapping      字段对应：账号标识必填，显示名与邮箱可选
+ * @param login            登录请求：地址、方法、内容格式、字段取值与固定请求头
+ * @param success          成功条件：某字段等于某值（唯一形式，不满足一律失败）
+ * @param errorMessage     失败说明字段，只用来写审计，不显示给登录的人
+ * @param token            令牌字段；配置了用户信息接口时用它携带令牌
+ * @param userInfo         用户信息接口；缺省（null）时账号标识直接从登录响应读（mapping.subject）
+ * @param mapping          字段对应：账号标识必填，显示名与邮箱可选
+ * @param subjectFromInput 账号标识直接取登录时输入的账号。给「登录接口只回令牌、不给身份」的对端用：
+ *                         对方已经校验了这对账号+密码，SpecFerry 用输入账号开户即可；此时不再调
+ *                         用户信息接口，mapping 可整体省略
  */
 @JsonIgnoreProperties(ignoreUnknown = true)
 public record CustomHttpConfig(LoginEndpoint login, SuccessCondition success, ErrorField errorMessage,
-        TokenField token, UserInfoEndpoint userInfo, FieldMapping mapping) implements ProviderConfig {
+        TokenField token, UserInfoEndpoint userInfo, FieldMapping mapping,
+        Boolean subjectFromInput) implements ProviderConfig {
 
     public static final String KIND = "CUSTOM_HTTP";
 
     public CustomHttpConfig {
+        boolean fromInput = Boolean.TRUE.equals(subjectFromInput);
         Objects.requireNonNull(login, "login must not be null");
         Objects.requireNonNull(success, "success must not be null");
-        Objects.requireNonNull(mapping, "mapping must not be null");
-        if (userInfo == null && (mapping.subject() == null || mapping.subject().isBlank())) {
+        if (!fromInput) {
+            Objects.requireNonNull(mapping, "mapping must not be null（对方只回令牌时可用 subjectFromInput=true）");
+        }
+        if (userInfo == null && !fromInput
+                && (mapping == null || mapping.subject() == null || mapping.subject().isBlank())) {
             throw new IllegalArgumentException("没有用户信息接口时，登录响应的映射必须提供 subject 路径");
         }
+    }
+
+    /** 账号标识是否取自登录输入（见 {@link #subjectFromInput}）。 */
+    public boolean subjectFromInputOrDefault() {
+        return Boolean.TRUE.equals(subjectFromInput);
     }
 
     @Override
@@ -161,7 +174,7 @@ public record CustomHttpConfig(LoginEndpoint login, SuccessCondition success, Er
     /**
      * 字段对应（点号路径）。
      *
-     * @param subject     账号标识路径，必填
+     * @param subject     账号标识路径，必填（subjectFromInput=true 时可整体省略）
      * @param displayName 显示名路径，可为 null
      * @param email       邮箱路径，可为 null
      */

@@ -73,6 +73,10 @@ class CustomHttpConnectorTest {
         });
         server.createContext("/no-token", exchange ->
                 respond(exchange, 200, "{\"code\":\"0\",\"data\":{\"other\":\"x\"}}"));
+        // 登录响应直接带账号标识（无用户信息接口的场景）
+        server.createContext("/logon-with-identity", exchange ->
+                respond(exchange, 200,
+                        "{\"code\":\"0\",\"data\":{\"token\":\"tok-1\",\"account\":\"u1001\",\"name\":\"张三\"}}"));
         server.createContext("/slow", exchange -> {
             try {
                 Thread.sleep(1500);
@@ -114,7 +118,7 @@ class CustomHttpConnectorTest {
                 new CustomHttpConfig.TokenField("data.token"),
                 new CustomHttpConfig.UserInfoEndpoint("GET", target("/userInfo"),
                         CustomHttpConfig.TokenIn.HEADER, "token", ""),
-                new CustomHttpConfig.FieldMapping("data.account", "data.name", "data.email"));
+                new CustomHttpConfig.FieldMapping("data.account", "data.name", "data.email"), null);
     }
 
     @Test
@@ -154,7 +158,7 @@ class CustomHttpConnectorTest {
                 new CustomHttpConfig.TokenField("data.token"),
                 new CustomHttpConfig.UserInfoEndpoint("GET", target("/userInfo"),
                         CustomHttpConfig.TokenIn.HEADER, "token", ""),
-                new CustomHttpConfig.FieldMapping("data.account", "data.name", "data.email"));
+                new CustomHttpConfig.FieldMapping("data.account", "data.name", "data.email"), null);
         connector(config).verify(new ExternalLoginCommand("corp", "alice", "password123".toCharArray(), null));
         assertThat(loginBodies).hasSize(1);
         // 表单格式 + SHA-256 小写 + 固定值字段
@@ -174,7 +178,7 @@ class CustomHttpConnectorTest {
                 null,
                 new CustomHttpConfig.UserInfoEndpoint("GET", target("/userInfo"),
                         CustomHttpConfig.TokenIn.HEADER, "token", ""),
-                new CustomHttpConfig.FieldMapping("data.account", "data.name", "data.email"));
+                new CustomHttpConfig.FieldMapping("data.account", "data.name", "data.email"), null);
         assertThatThrownBy(() -> connector(config).login("corp", "alice", "x".toCharArray()))
                 .isInstanceOfSatisfying(AuthenticationFailed.class,
                         e -> assertThat(e.reasonCode()).isEqualTo("AUTH_EXTERNAL_REJECTED"));
@@ -192,7 +196,7 @@ class CustomHttpConnectorTest {
                 new CustomHttpConfig.TokenField("data.token"),
                 new CustomHttpConfig.UserInfoEndpoint("GET", target("/userInfo"),
                         CustomHttpConfig.TokenIn.HEADER, "token", ""),
-                new CustomHttpConfig.FieldMapping("data.account", "data.name", "data.email"));
+                new CustomHttpConfig.FieldMapping("data.account", "data.name", "data.email"), null);
         assertThatThrownBy(() -> connector(config).login("corp", "alice", "x".toCharArray()))
                 .isInstanceOf(AuthenticationFailed.class);
         // 302 原样返回、不跟过去（避免把密码摘要带到第三处，docs/25 §3.2）
@@ -210,7 +214,7 @@ class CustomHttpConnectorTest {
                 new CustomHttpConfig.TokenField("data.token"),
                 new CustomHttpConfig.UserInfoEndpoint("GET", target("/userInfo"),
                         CustomHttpConfig.TokenIn.HEADER, "token", ""),
-                new CustomHttpConfig.FieldMapping("data.account", "data.name", "data.email"));
+                new CustomHttpConfig.FieldMapping("data.account", "data.name", "data.email"), null);
         assertThatThrownBy(() -> connector(config).login("corp", "alice", "x".toCharArray()))
                 .isInstanceOfSatisfying(AuthenticationFailed.class,
                         e -> assertThat(e.reasonCode()).isEqualTo("EXTERNAL_UNAVAILABLE"));
@@ -228,7 +232,7 @@ class CustomHttpConnectorTest {
                 new CustomHttpConfig.TokenField("data.token"),
                 new CustomHttpConfig.UserInfoEndpoint("GET", target("/userInfo"),
                         CustomHttpConfig.TokenIn.HEADER, "token", ""),
-                new CustomHttpConfig.FieldMapping("data.account", "data.name", "data.email"));
+                new CustomHttpConfig.FieldMapping("data.account", "data.name", "data.email"), null);
         assertThatThrownBy(() -> connector(config).login("corp", "alice", "x".toCharArray()))
                 .isInstanceOfSatisfying(AuthenticationFailed.class,
                         e -> assertThat(e.reasonCode()).isEqualTo("EXTERNAL_UNAVAILABLE"));
@@ -242,6 +246,63 @@ class CustomHttpConnectorTest {
         assertThat(CustomHttpConnector.at(root, "a.b.missing")).isNull();
         assertThat(CustomHttpConnector.at(root, "")).isNull();
         assertThat(CustomHttpConnector.at(root, null)).isNull();
+    }
+
+    /** 对方只回令牌：subjectFromInput=true 时账号标识取登录输入的账号，且不调用户信息接口。 */
+    @Test
+    void subjectFromInputUsesTypedUsernameWithoutUserInfo() {
+        CustomHttpConfig config = new CustomHttpConfig(
+                new CustomHttpConfig.LoginEndpoint("POST", target("/logon"), "JSON", List.of(
+                        new CustomHttpConfig.InputField("userCode", CustomHttpConfig.ValueFrom.USERNAME, null),
+                        new CustomHttpConfig.InputField("password",
+                                CustomHttpConfig.ValueFrom.PASSWORD_SHA256_HEX_UPPER, null)),
+                        null),
+                new CustomHttpConfig.SuccessCondition("code", "0"),
+                new CustomHttpConfig.ErrorField("message"),
+                new CustomHttpConfig.TokenField("data.token"),
+                null,
+                null,
+                Boolean.TRUE);
+        ExternalIdentity identity = connector(config)
+                .verify(new ExternalLoginCommand("tms", "014", "password123".toCharArray(), null));
+        assertThat(identity.issuer()).isEqualTo("provider:tms");
+        assertThat(identity.subject()).isEqualTo("014");
+        assertThat(identity.displayName()).isNull();
+        // 不再调用户信息接口
+        assertThat(userInfoTokens).isEmpty();
+    }
+
+    /** 没有用户信息接口时，账号标识直接从登录响应读（mapping.subject 指向登录响应）。 */
+    @Test
+    void identityComesFromLoginResponseWhenNoUserInfo() {
+        CustomHttpConfig config = new CustomHttpConfig(
+                new CustomHttpConfig.LoginEndpoint("POST", target("/logon-with-identity"), "JSON", List.of(
+                        new CustomHttpConfig.InputField("account", CustomHttpConfig.ValueFrom.USERNAME, null)),
+                        null),
+                new CustomHttpConfig.SuccessCondition("code", "0"),
+                new CustomHttpConfig.ErrorField("message"),
+                new CustomHttpConfig.TokenField("data.token"),
+                null,
+                new CustomHttpConfig.FieldMapping("data.account", "data.name", null),
+                null);
+        ExternalIdentity identity = connector(config)
+                .verify(new ExternalLoginCommand("corp", "alice", "password123".toCharArray(), null));
+        assertThat(identity.subject()).isEqualTo("u1001");
+        assertThat(identity.displayName()).isEqualTo("张三");
+        assertThat(userInfoTokens).isEmpty();
+    }
+
+    /** mapping 缺省且未声明 subjectFromInput：配置不合法。 */
+    @Test
+    void mappingIsRequiredUnlessSubjectFromInput() {
+        assertThatThrownBy(() -> new CustomHttpConfig(
+                new CustomHttpConfig.LoginEndpoint("POST", target("/logon"), "JSON", List.of(
+                        new CustomHttpConfig.InputField("account", CustomHttpConfig.ValueFrom.USERNAME, null)),
+                        null),
+                new CustomHttpConfig.SuccessCondition("code", "0"),
+                new CustomHttpConfig.ErrorField("message"),
+                null, null, null, null))
+                .isInstanceOf(NullPointerException.class);
     }
 
     private static void respond(HttpExchange exchange, int status, String body) throws IOException {

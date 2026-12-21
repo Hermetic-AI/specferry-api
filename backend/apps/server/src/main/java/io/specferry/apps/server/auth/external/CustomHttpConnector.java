@@ -84,15 +84,28 @@ public class CustomHttpConnector implements IdentityConnector {
     public ExternalIdentity verify(ExternalLoginCommand command) {
         char[] credential = command.credential();
         try {
-            String token = login(command.providerCode(), command.username(), credential);
-            // 令牌只用来取一次用户信息，用完即弃，不保存不回显（docs/25 §4.5）
-            JsonNode info = token == null ? null : fetchUserInfo(token);
-            return mapIdentity(command.providerCode(), info);
+            LoginOutcome outcome = login(command.providerCode(), command.username(), credential);
+            JsonNode info;
+            if (config.subjectFromInputOrDefault()) {
+                // 账号标识取登录输入的账号（对方只回令牌）：不再调用户信息接口
+                info = null;
+            } else if (config.userInfo() == null) {
+                // 账号标识直接从登录响应读（docs/25 §3.2）
+                info = outcome.root();
+            } else {
+                // 令牌只用来取一次用户信息，用完即弃，不保存不回显（docs/25 §4.5）
+                info = fetchUserInfo(outcome.token());
+            }
+            return mapIdentity(command.providerCode(), info, command.username());
         } finally {
             // 凭据只保留在内存，用完即抹（ExternalLoginCommand 契约）
             Arrays.fill(credential, '\0');
             command.destroy();
         }
+    }
+
+    /** 登录结果：完整响应（供账号标识映射读）与令牌原文（用完即弃）。 */
+    public record LoginOutcome(JsonNode root, String token) {
     }
 
     // ------------------------------------------------------------------
@@ -102,10 +115,10 @@ public class CustomHttpConnector implements IdentityConnector {
     /**
      * 第一步：调用登录接口并检查成功条件。
      *
-     * @return 令牌原文（用完即弃）；没有配置令牌字段时返回 null
+     * @return 登录响应根与令牌原文（令牌用完即弃）；没有配置令牌字段时令牌为 null
      * @throws AuthenticationFailed AUTH_EXTERNAL_REJECTED（对方拒绝）或 EXTERNAL_UNAVAILABLE（不可用/格式错）
      */
-    public String login(String providerCode, String username, char[] credential) {
+    public LoginOutcome login(String providerCode, String username, char[] credential) {
         CustomHttpConfig.LoginEndpoint login = config.login();
         boolean json = login.contentTypeOrDefault().equals("JSON");
 
@@ -134,14 +147,14 @@ public class CustomHttpConnector implements IdentityConnector {
             throw new AuthenticationFailed(REASON_REJECTED);
         }
         if (config.token() == null || isBlank(config.token().path())) {
-            return null;
+            return new LoginOutcome(root, null);
         }
         JsonNode tokenNode = at(root, config.token().path());
         if (tokenNode == null || tokenNode.isNull() || tokenNode.asText().isBlank()) {
             // 登录成功但响应里没有约定的令牌字段：返回不符合配置
             throw new AuthenticationFailed(REASON_UNAVAILABLE);
         }
-        return tokenNode.asText();
+        return new LoginOutcome(root, tokenNode.asText());
     }
 
     /**
@@ -170,16 +183,24 @@ public class CustomHttpConnector implements IdentityConnector {
         return parse(response.body());
     }
 
-    /** 字段对应：从用户信息（或登录响应）JSON 里读账号标识、显示名、邮箱；账号标识缺失按格式错处理。 */
-    public ExternalIdentity mapIdentity(String providerCode, JsonNode info) {
+    /**
+     * 第三步：字段对应，得到第三方身份。
+     *
+     * @param info 用户信息响应，或未配置用户信息接口时的登录响应根；subjectFromInput 时忽略并取输入账号
+     * @param inputUsername 登录时输入的账号（subjectFromInput=true 时作为账号标识）
+     * @throws AuthenticationFailed EXTERNAL_UNAVAILABLE（账号标识缺失）
+     */
+    public ExternalIdentity mapIdentity(String providerCode, JsonNode info, String inputUsername) {
         CustomHttpConfig.FieldMapping mapping = config.mapping();
-        String subject = info == null ? null : textAt(info, mapping.subject());
+        String subject = config.subjectFromInputOrDefault() ? inputUsername
+                : info == null ? null : textAt(info, mapping.subject());
         if (subject == null || subject.isBlank()) {
             throw new AuthenticationFailed(REASON_UNAVAILABLE);
         }
-        String displayName = info == null || isBlank(mapping.displayName()) ? null
+        String displayName = info == null || mapping == null || isBlank(mapping.displayName()) ? null
                 : textAt(info, mapping.displayName());
-        String email = info == null || isBlank(mapping.email()) ? null : textAt(info, mapping.email());
+        String email = info == null || mapping == null || isBlank(mapping.email()) ? null
+                : textAt(info, mapping.email());
         return new ExternalIdentity(LoginProviderService.ISSUER_PREFIX + providerCode, subject, displayName, email);
     }
 

@@ -275,18 +275,24 @@ public class ExternalLoginService {
         char[] credential = password == null ? new char[0] : password.toCharArray();
         try {
             long loginStart = System.nanoTime();
-            String token = connector.login("test", username, credential);
+            CustomHttpConnector.LoginOutcome outcome = connector.login("test", username, credential);
             TestStep loginStep = new TestStep("登录接口", elapsedMs(loginStart), 200);
-            if (token == null) {
+            if (httpConfig.subjectFromInputOrDefault()) {
+                // 账号标识取登录输入的账号（对方只回令牌）：不调用户信息接口
+                ExternalIdentity identity = connector.mapIdentity("test", null, username);
+                return new TestOutcome(true, List.of(loginStep), identity.subject(), identity.displayName(),
+                        identity.email(), null);
+            }
+            if (httpConfig.userInfo() == null) {
                 // 没有配置用户信息接口：账号标识直接从登录响应读
-                ExternalIdentity identity = connector.mapIdentity("test", null);
+                ExternalIdentity identity = connector.mapIdentity("test", outcome.root(), username);
                 return new TestOutcome(true, List.of(loginStep), identity.subject(), identity.displayName(),
                         identity.email(), null);
             }
             long infoStart = System.nanoTime();
-            JsonNode info = connector.fetchUserInfo(token);
+            JsonNode info = connector.fetchUserInfo(outcome.token());
             TestStep infoStep = new TestStep("用户信息接口", elapsedMs(infoStart), 200);
-            ExternalIdentity identity = connector.mapIdentity("test", info);
+            ExternalIdentity identity = connector.mapIdentity("test", info, username);
             return new TestOutcome(true, List.of(loginStep, infoStep), identity.subject(), identity.displayName(),
                     identity.email(), null);
         } catch (AuthenticationFailed e) {
